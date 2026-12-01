@@ -27,18 +27,26 @@ func (s *Server) handleRulePreview(w http.ResponseWriter, r *http.Request) {
 	name := strings.TrimSpace(r.URL.Query().Get("name"))
 	rawURL := strings.TrimSpace(r.URL.Query().Get("url"))
 
-	if name != "" && !validRuleName(name) { writeError(w,http.StatusBadRequest,"Invalid rule name"); return }
+	if name != "" && !validRuleName(name) {
+		writeError(w, http.StatusBadRequest, "Invalid rule name")
+		return
+	}
 	var data []byte
 	var source string
+	var declaredMRS, providerMRS bool
+	var providerPath, providerURL string
 
 	if name != "" {
 		for _, p := range s.editor.GetRuleProviders() {
 			if p.Name == name {
 				configuredPath := p.Path
+				providerPath, providerURL = p.Path, p.URL
+				providerMRS = p.ExplicitFormat && strings.EqualFold(p.Format, "mrs")
 				fullPath, pathErr := s.safeRulePath(configuredPath)
 				if b, err := readPreviewFile(fullPath, pathErr); err == nil && len(b) > 0 {
 					data = b
 					source = "local"
+					declaredMRS = providerMRS || hasMRSSuffix(fullPath)
 				} else if rawURL == "" && p.URL != "" {
 					rawURL = p.URL
 				}
@@ -52,6 +60,7 @@ func (s *Server) handleRulePreview(w http.ResponseWriter, r *http.Request) {
 				if b, err := s.readSafePreview(candidate); err == nil && len(b) > 0 {
 					data = b
 					source = "local"
+					declaredMRS = hasMRSSuffix(candidate) || (providerMRS && providerPath == "")
 					break
 				}
 			}
@@ -64,6 +73,7 @@ func (s *Server) handleRulePreview(w http.ResponseWriter, r *http.Request) {
 				if b, err := s.readSafePreview(candidate); err == nil && len(b) > 0 {
 					data = b
 					source = "local"
+					declaredMRS = hasMRSSuffix(candidate) || (providerMRS && rawURL == providerURL)
 				}
 			}
 		}
@@ -101,12 +111,23 @@ func (s *Server) handleRulePreview(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		if len(b) > maxPreviewBytes { writeError(w,http.StatusRequestEntityTooLarge,"Ruleset exceeds preview limit"); return }
+		if len(b) > maxPreviewBytes {
+			writeError(w, http.StatusRequestEntityTooLarge, "Ruleset exceeds preview limit")
+			return
+		}
 		data = b
 		source = "remote"
+		declaredMRS = hasMRSSuffix(req.URL.Path) || (providerMRS && rawURL == providerURL)
+		if resp.Request != nil {
+			declaredMRS = declaredMRS || hasMRSSuffix(resp.Request.URL.Path)
+		}
 	}
 
-	decoded, err := mrs.DecodeAny(data)
+	decode := mrs.DecodeAny
+	if declaredMRS {
+		decode = mrs.DecodeMRS
+	}
+	decoded, err := decode(data)
 	if err != nil {
 		writeError(w, http.StatusUnprocessableEntity, fmt.Sprintf("Failed to decode ruleset: %v", err))
 		return
@@ -124,4 +145,8 @@ func (s *Server) handleRulePreview(w http.ResponseWriter, r *http.Request) {
 		Count:  len(decoded.Rules),
 		Rules:  decoded.Rules,
 	})
+}
+
+func hasMRSSuffix(path string) bool {
+	return strings.EqualFold(filepath.Ext(path), ".mrs")
 }

@@ -199,7 +199,7 @@ curl -X POST http://127.0.0.1:8787/api/rules \
 
 ## Building from Source
 
-Requires Go 1.26.2 or later. Node.js is needed only at build time to bundle local CSS.
+Requires Go 1.26.11 or later. Node.js is needed only at build time to bundle local CSS.
 
 ```sh
 # Clone repository

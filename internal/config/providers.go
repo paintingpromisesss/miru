@@ -8,13 +8,14 @@ import (
 )
 
 type RuleProviderEntry struct {
-	Name     string `json:"name"`
-	Type     string `json:"type"`
-	Behavior string `json:"behavior"`
-	Format   string `json:"format"`
-	URL      string `json:"url"`
-	Path     string `json:"path"`
-	Interval int    `json:"interval"`
+	Name           string `json:"name"`
+	Type           string `json:"type"`
+	Behavior       string `json:"behavior"`
+	Format         string `json:"format"`
+	ExplicitFormat bool   `json:"-"`
+	URL            string `json:"url"`
+	Path           string `json:"path"`
+	Interval       int    `json:"interval"`
 }
 
 func (e *YAMLEditor) GetRuleProviders() []RuleProviderEntry {
@@ -49,6 +50,7 @@ func (e *YAMLEditor) GetRuleProviders() []RuleProviderEntry {
 					entry.Behavior = v
 				case "format":
 					entry.Format = v
+					entry.ExplicitFormat = true
 				case "url":
 					entry.URL = v
 				case "path":

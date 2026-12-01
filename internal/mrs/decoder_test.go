@@ -1,83 +1,79 @@
 package mrs
 
 import (
-	"io"
-	"net/http"
+	"errors"
+	"os"
+	"slices"
 	"testing"
-	"time"
+
+	"github.com/klauspost/compress/zstd"
 )
 
-func TestDecodeDomainMRS(t *testing.T) {
-	// Download small MRS file for testing
-	url := "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/google.mrs"
-	client := http.Client{Timeout: 15 * time.Second}
-	resp, err := client.Get(url)
+func TestDecodeMRSFixtures(t *testing.T) {
+	encoder, err := zstd.NewWriter(nil, zstd.WithEncoderCRC(true))
 	if err != nil {
-		t.Skipf("skipping live test due to network: %v", err)
+		t.Fatal(err)
 	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		t.Skipf("skipping live test: HTTP %d", resp.StatusCode)
-	}
-
-	data, err := io.ReadAll(resp.Body)
-	if err != nil {
-		t.Fatalf("failed to read body: %v", err)
-	}
-
-	decoded, err := Decode(data)
-	if err != nil {
-		t.Fatalf("Decode failed: %v", err)
-	}
-
-	if decoded.Type != TypeDomain {
-		t.Errorf("expected domain type, got %s", decoded.Type)
-	}
-
-	if len(decoded.Rules) == 0 {
-		t.Errorf("expected non-empty rules, got 0")
-	}
-
-	t.Logf("Decoded %d rules from google.mrs (header count %d). First 5 rules:", len(decoded.Rules), decoded.Count)
-	for i := 0; i < len(decoded.Rules) && i < 5; i++ {
-		t.Logf("  [%d] %s", i, decoded.Rules[i])
+	defer encoder.Close()
+	for _, tc := range []struct {
+		kind RuleType
+		want []string
+	}{
+		{TypeDomain, []string{"a", "b"}},
+		{TypeIPCIDR, []string{"192.0.2.0/24", "2001:db8::/127"}},
+	} {
+		t.Run(string(tc.kind), func(t *testing.T) {
+			raw := readFixture(t, string(tc.kind))
+			for _, data := range [][]byte{raw, encoder.EncodeAll(raw, nil)} {
+				got, err := DecodeAny(data)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got.Type != tc.kind || got.Count != len(tc.want) || !slices.Equal(got.Rules, tc.want) {
+					t.Fatalf("got %+v, want %s %v", got, tc.kind, tc.want)
+				}
+			}
+		})
 	}
 }
 
-func TestDecodeIPCIDRMRS(t *testing.T) {
-	url := "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geoip/telegram.mrs"
-	client := http.Client{Timeout: 15 * time.Second}
-	resp, err := client.Get(url)
+func readFixture(t testing.TB, kind string) []byte {
+	t.Helper()
+	data, err := os.ReadFile("testdata/" + kind + ".mrs")
 	if err != nil {
-		t.Skipf("skipping live test due to network: %v", err)
+		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	return data
+}
 
-	if resp.StatusCode != http.StatusOK {
-		t.Skipf("skipping live test: HTTP %d", resp.StatusCode)
-	}
-
-	data, err := io.ReadAll(resp.Body)
+func TestDecodeMRSRejectsInvalidInput(t *testing.T) {
+	raw := readFixture(t, "domain")
+	encoder, err := zstd.NewWriter(nil, zstd.WithEncoderCRC(true))
 	if err != nil {
-		t.Fatalf("failed to read body: %v", err)
+		t.Fatal(err)
 	}
+	defer encoder.Close()
+	compressed := encoder.EncodeAll(raw, nil)
+	badVersion := slices.Clone(raw)
+	badVersion[3]++
+	for _, data := range [][]byte{raw[:3], raw[:len(raw)-1], compressed[:len(compressed)-1], badVersion} {
+		if got, err := DecodeMRS(data); err == nil || got != nil {
+			t.Fatalf("expected only an error for %d bytes, got %+v, %v", len(data), got, err)
+		}
+	}
+	if _, err := DecodeAny(badVersion); !errors.Is(err, ErrInvalidVersion) {
+		t.Fatalf("expected unsupported version, got %v", err)
+	}
+}
 
-	decoded, err := Decode(data)
-	if err != nil {
-		t.Fatalf("Decode failed: %v", err)
+func FuzzDecodeMRS(f *testing.F) {
+	for _, kind := range []string{"domain", "ipcidr"} {
+		f.Add(readFixture(f, kind))
 	}
-
-	if decoded.Type != TypeIPCIDR {
-		t.Errorf("expected ipcidr type, got %s", decoded.Type)
-	}
-
-	if len(decoded.Rules) == 0 {
-		t.Errorf("expected non-empty rules, got 0")
-	}
-
-	t.Logf("Decoded %d CIDRs from telegram.mrs. First 5 CIDRs:", len(decoded.Rules))
-	for i := 0; i < len(decoded.Rules) && i < 5; i++ {
-		t.Logf("  [%d] %s", i, decoded.Rules[i])
-	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		got, err := DecodeMRS(data)
+		if (got == nil) == (err == nil) {
+			t.Fatalf("expected either a ruleset or an error, got %+v, %v", got, err)
+		}
+	})
 }

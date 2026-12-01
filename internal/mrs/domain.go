@@ -69,7 +69,9 @@ func readDomainSet(r io.Reader) ([]string, error) {
 	ds.selects, ds.ranks = bitmap.IndexSelect32R64(ds.labelBitmap)
 
 	var rawKeys []string
-	if !ds.traverse(0, 0, nil, &rawKeys) { return nil, errors.New("invalid or oversized domain trie") }
+	if !ds.traverse(0, 0, nil, &rawKeys) {
+		return nil, errors.New("invalid or oversized domain trie")
+	}
 	slices.Sort(rawKeys)
 
 	// Remove trie internal markers (+.xxx)
@@ -85,24 +87,37 @@ func readDomainSet(r io.Reader) ([]string, error) {
 }
 
 func (ds *domainSet) traverse(nodeID, bmIdx int, currentKey []byte, rawKeys *[]string) bool {
-	if nodeID < 0 || nodeID >= len(ds.leaves)*64 || bmIdx < 0 || bmIdx >= len(ds.labelBitmap)*64 || len(currentKey) > 512 { return false }
+	if nodeID < 0 || nodeID >= len(ds.leaves)*64 || bmIdx < 0 || bmIdx >= len(ds.labelBitmap)*64 || len(currentKey) > 512 {
+		return false
+	}
 	if getBit(ds.leaves, nodeID) != 0 {
-		if len(*rawKeys) >= maxPreviewRules { return false }
+		if len(*rawKeys) >= maxPreviewRules {
+			return false
+		}
 		*rawKeys = append(*rawKeys, reverseRunes(string(currentKey)))
 	}
 
 	for ; ; bmIdx++ {
-		if bmIdx >= len(ds.labelBitmap)*64 { return false }
+		if bmIdx >= len(ds.labelBitmap)*64 {
+			return false
+		}
 		if getBit(ds.labelBitmap, bmIdx) != 0 {
 			return true
 		}
-		if bmIdx-nodeID < 0 || bmIdx-nodeID >= len(ds.labels) { return false }
-		nextLabel := ds.labels[bmIdx-nodeID]
+		labelIdx := bmIdx - nodeID
+		if labelIdx < 0 || labelIdx >= len(ds.labels) {
+			return false
+		}
+		nextLabel := ds.labels[labelIdx]
 		currentKey = append(currentKey, nextLabel)
-		nextNodeID := countZeros(ds.labelBitmap, ds.ranks, bmIdx+1)
-		if nextNodeID <= nodeID || nextNodeID > len(ds.labels) { return false }
-		nextBmIdx := selectIthOne(ds.labelBitmap, ds.ranks, ds.selects, nextNodeID-1) + 1
-		if !ds.traverse(nextNodeID, nextBmIdx, currentKey, rawKeys) {
+		// Rank excludes bmIdx, which is an edge (zero bit).
+		onesBefore, _ := bitmap.Rank64(ds.labelBitmap, ds.ranks, int32(bmIdx))
+		nextNodeID := bmIdx + 1 - int(onesBefore)
+		if nextNodeID <= nodeID || nextNodeID > len(ds.labels) || nextNodeID > int(ds.ranks[len(ds.ranks)-1]) {
+			return false
+		}
+		separator, _ := bitmap.Select32R64(ds.labelBitmap, ds.selects, ds.ranks, int32(nextNodeID-1))
+		if int(separator) <= bmIdx || !ds.traverse(nextNodeID, int(separator)+1, currentKey, rawKeys) {
 			return false
 		}
 		currentKey = currentKey[:len(currentKey)-1]
@@ -111,16 +126,6 @@ func (ds *domainSet) traverse(nodeID, bmIdx int, currentKey []byte, rawKeys *[]s
 
 func getBit(bm []uint64, i int) uint64 {
 	return bm[i>>6] & (1 << uint(i&63))
-}
-
-func countZeros(bm []uint64, ranks []int32, i int) int {
-	a, _ := bitmap.Rank64(bm, ranks, int32(i))
-	return i - int(a)
-}
-
-func selectIthOne(bm []uint64, ranks, selects []int32, i int) int {
-	a, _ := bitmap.Select32R64(bm, selects, ranks, int32(i))
-	return int(a)
 }
 
 func reverseRunes(s string) string {

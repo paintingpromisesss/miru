@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -206,52 +207,51 @@ func TestWebUIEmbedded(t *testing.T) {
 }
 
 func TestAPI_RulePreview(t *testing.T) {
-	_, mux, _, rulesDir := setupTestServer(t)
-
-	// 1. Test local text rule preview
-	localRulePath := filepath.Join(rulesDir, "custom.txt")
-	_ = os.WriteFile(localRulePath, []byte("domain:example.com\n+.google.com\n1.1.1.1/32\n"), 0644)
-
-	req := httptest.NewRequest(http.MethodGet, "/api/rules/preview?name=custom", nil)
-	rec := httptest.NewRecorder()
-	mux.ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusOK {
-		t.Fatalf("Preview local rule failed with HTTP %d: %s", rec.Code, rec.Body.String())
+	srv, mux, cfgPath, rulesDir := setupTestServer(t)
+	mrs, err := os.ReadFile("../mrs/testdata/ipcidr.mrs")
+	if err != nil {
+		t.Fatal(err)
 	}
-
-	var preview RulePreviewResponse
-	if err := json.Unmarshal(rec.Body.Bytes(), &preview); err != nil {
-		t.Fatalf("Unmarshal preview response: %v", err)
-	}
-
-	if preview.Source != "local" {
-		t.Errorf("Expected source 'local', got %s", preview.Source)
-	}
-	if preview.Count != 3 {
-		t.Errorf("Expected 3 rules, got %d", preview.Count)
-	}
-
-	// 2. Test remote MRS preview (Telegram GeoIP)
-	remoteURL := "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geoip/telegram.mrs"
-	reqRemote := httptest.NewRequest(http.MethodGet, "/api/rules/preview?url="+remoteURL, nil)
-	recRemote := httptest.NewRecorder()
-	mux.ServeHTTP(recRemote, reqRemote)
-
-	if recRemote.Code == http.StatusOK {
-		var remotePreview RulePreviewResponse
-		if err := json.Unmarshal(recRemote.Body.Bytes(), &remotePreview); err != nil {
-			t.Fatalf("Unmarshal remote preview response: %v", err)
-		}
-		if remotePreview.Source != "remote" {
-			t.Errorf("Expected source 'remote', got %s", remotePreview.Source)
-		}
-		if remotePreview.Type != "ipcidr" {
-			t.Errorf("Expected type 'ipcidr', got %s", remotePreview.Type)
-		}
-		if remotePreview.Count == 0 {
-			t.Errorf("Expected non-zero rules count")
-		}
+	for _, tc := range []struct {
+		file     string
+		data     []byte
+		kind     string
+		want     []string
+		provider string
+	}{
+		{"rules.txt", []byte("+.example.com\n"), "classical", []string{"+.example.com"}, "{}"},
+		{"rules.yaml", []byte("payload:\n  - example.com\n"), "classical", []string{"example.com"}, "{rules: {path: rules.yaml}}"},
+		{"rules.mrs", mrs, "ipcidr", []string{"192.0.2.0/24", "2001:db8::/127"}, "{}"},
+		{"rules.mrs", []byte("MRS"), "", nil, "{}"},
+		{"rules", []byte("MRS"), "", nil, "{rules: {path: rules, format: mrs}}"},
+	} {
+		t.Run(tc.file+"/"+tc.kind, func(t *testing.T) {
+			cfg := strings.Replace(testYAML, "rule-providers: {}", "rule-providers: "+tc.provider, 1)
+			if err := os.WriteFile(cfgPath, []byte(cfg), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := srv.editor.ReloadFromDisk(); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(rulesDir, tc.file)
+			if err := os.WriteFile(path, tc.data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Remove(path) })
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/rules/preview?name=rules", nil))
+			if tc.want == nil {
+				var body map[string]json.RawMessage
+				if rec.Code != http.StatusUnprocessableEntity || json.Unmarshal(rec.Body.Bytes(), &body) != nil || body["rules"] != nil || body["error"] == nil {
+					t.Fatalf("expected JSON error without rules, got %d: %s", rec.Code, rec.Body.String())
+				}
+				return
+			}
+			var preview RulePreviewResponse
+			if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &preview) != nil || preview.Source != "local" || preview.Type != tc.kind || preview.Count != len(tc.want) || !slices.Equal(preview.Rules, tc.want) {
+				t.Fatalf("unexpected preview %d: %s", rec.Code, rec.Body.String())
+			}
+		})
 	}
 }
 
@@ -526,5 +526,3 @@ func TestSettingsEndpoints(t *testing.T) {
 		t.Fatalf("DELETE /api/raw-rules failed: %d: %s", rec.Code, rec.Body.String())
 	}
 }
-
-

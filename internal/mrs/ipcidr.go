@@ -1,4 +1,4 @@
-﻿package mrs
+package mrs
 
 import (
 	"encoding/binary"

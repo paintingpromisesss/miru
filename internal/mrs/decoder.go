@@ -36,11 +36,12 @@ type DecodedRuleSet struct {
 	Rules []string `json:"rules"`
 }
 
-// DecodeAny attempts to decode MRS binary first, and falls back to YAML or plain text.
+// DecodeAny uses YAML or text only when no binary signature is recognized.
 func DecodeAny(data []byte) (*DecodedRuleSet, error) {
 	if len(data) >= 4 && data[0] == 0x28 && data[1] == 0xb5 && data[2] == 0x2f && data[3] == 0xfd {
 		return Decode(data)
-	} else if len(data) >= 4 && bytes.Equal(data[:4], MagicBytes[:]) {
+	}
+	if len(data) >= 4 && bytes.HasPrefix(data, MagicBytes[:3]) && data[3] < ' ' && !strings.ContainsRune("\t\r\n", rune(data[3])) {
 		return decodeStream(bytes.NewReader(data))
 	}
 
@@ -52,7 +53,9 @@ func DecodeAny(data []byte) (*DecodedRuleSet, error) {
 	}
 	var yf yamlFile
 	if err := yaml.Unmarshal(data, &yf); err == nil && len(yf.Payload) > 0 {
-		if len(yf.Payload) > maxPreviewRules { return nil, errors.New("too many rules for preview") }
+		if len(yf.Payload) > maxPreviewRules {
+			return nil, errors.New("too many rules for preview")
+		}
 		return &DecodedRuleSet{
 			Type:  TypeClassical,
 			Count: len(yf.Payload),
@@ -67,7 +70,9 @@ func DecodeAny(data []byte) (*DecodedRuleSet, error) {
 		if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, "//") {
 			continue
 		}
-		if len(lines) >= maxPreviewRules { return nil, errors.New("too many rules for preview") }
+		if len(lines) >= maxPreviewRules {
+			return nil, errors.New("too many rules for preview")
+		}
 		lines = append(lines, trimmed)
 	}
 
@@ -76,6 +81,14 @@ func DecodeAny(data []byte) (*DecodedRuleSet, error) {
 		Count: len(lines),
 		Rules: lines,
 	}, nil
+}
+
+// DecodeMRS accepts raw or compressed MRS without trying text formats.
+func DecodeMRS(data []byte) (*DecodedRuleSet, error) {
+	if bytes.HasPrefix(data, MagicBytes[:3]) {
+		return decodeStream(bytes.NewReader(data))
+	}
+	return Decode(data)
 }
 
 // Decode parses an MRS binary stream (zstd compressed) and returns the rules list.
@@ -93,8 +106,11 @@ func decodeStream(reader io.Reader) (*DecodedRuleSet, error) {
 	if _, err := io.ReadFull(reader, magic[:]); err != nil {
 		return nil, fmt.Errorf("read magic: %w", err)
 	}
-	if magic != MagicBytes {
+	if !bytes.Equal(magic[:3], MagicBytes[:3]) {
 		return nil, ErrInvalidMagic
+	}
+	if magic[3] != MagicBytes[3] {
+		return nil, ErrInvalidVersion
 	}
 
 	var behaviorByte [1]byte
@@ -148,5 +164,13 @@ func decodeStream(reader io.Reader) (*DecodedRuleSet, error) {
 		return nil, fmt.Errorf("%w: %d", ErrInvalidBehavior, behaviorByte[0])
 	}
 
+	// Read through the end of the stream so zstd can validate the frame trailer.
+	var tail [1]byte
+	if _, err := io.ReadFull(reader, tail[:]); err != io.EOF {
+		if err != nil {
+			return nil, fmt.Errorf("read MRS trailer: %w", err)
+		}
+		return nil, errors.New("unexpected trailing MRS data")
+	}
 	return res, nil
 }
