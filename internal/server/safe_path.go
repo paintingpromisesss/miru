@@ -155,26 +155,41 @@ func (s *Server) readConfiguredRuleCache(path string) ([]byte, error) {
 	return s.readRuleCache(key)
 }
 
-func (s *Server) readRuleCache(key string) ([]byte, error) {
+// Open through the configured root, not through a client path. Capturing the
+// size and identity from the opened descriptor supports immutable rename-style
+// updates and does not trust a pathname stat across the open.
+func (s *Server) openRegularRuleCache(key string) (*os.File, os.FileInfo, error) {
 	if s.rulesDir == "" || key == "." || !filepath.IsLocal(key) {
-		return nil, errRuleCachePath
+		return nil, nil, errRuleCachePath
 	}
 	root, err := s.openRuleCache()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer root.Close()
 	info, err := root.Stat(key)
-	if err != nil || !info.Mode().IsRegular() || info.Size() > maxPreviewBytes {
-		return nil, errRuleCachePath
+	if err != nil || !info.Mode().IsRegular() {
+		return nil, nil, errRuleCachePath
 	}
 	f, err := root.OpenFile(key, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	info, err = f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		f.Close()
+		return nil, nil, errRuleCachePath
+	}
+	return f, info, nil
+}
+
+func (s *Server) readRuleCache(key string) ([]byte, error) {
+	f, info, err := s.openRegularRuleCache(key)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	info, err = f.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Size() > maxPreviewBytes {
+	if info.Size() > maxPreviewBytes {
 		return nil, errRuleCachePath
 	}
 	b, err := io.ReadAll(io.LimitReader(f, maxPreviewBytes+1))

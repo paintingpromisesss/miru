@@ -336,7 +336,7 @@ const API = {
     const source = selector.catalog
       ? { catalog: selector.catalog, item: selector.item } : { provider: selector.provider };
     return fetch('/api/rules/preview', {
-      method: 'POST', headers: {'Content-Type': 'application/json'}, signal,
+      method: 'POST', headers: {'Content-Type': 'application/json','X-Miru-Preview-Client':'no-mrs'}, signal,
       body: JSON.stringify({...source, ...options})
     }).then(previewResponse).then(r => r.json());
   },
@@ -344,7 +344,7 @@ const API = {
     const source = selector.catalog
       ? { catalog: selector.catalog, item: selector.item } : { provider: selector.provider };
     return fetch('/api/rules/preview/export', {
-      method: 'POST', headers: {'Content-Type': 'application/json'}, signal,
+      method: 'POST', headers: {'Content-Type': 'application/json','X-Miru-Preview-Client':'no-mrs'}, signal,
       body: JSON.stringify({...source, version})
     }).then(previewResponse);
   }
@@ -3570,6 +3570,72 @@ async function previewResponse(response) {
   throw err;
 }
 
+const mrsPreviewLimit = 16 * 1024 * 1024;
+const mrsPlainExportLimit = 64 * 1024 * 1024;
+
+function openMRSWorker() {
+  const w = new Worker('/assets/mrs/worker.js');
+  const pending = new Map();
+  let next = 0, closed = false;
+  const fail = error => {
+    w.terminate(); closed = true;
+    for (const {reject} of pending.values()) reject(error);
+    pending.clear();
+  };
+  w.onerror = () => fail(new Error('Browser MRS decoder could not start'));
+  w.onmessageerror = () => fail(new Error('Browser MRS decoder returned invalid data'));
+  w.onmessage = ({data}) => {
+    if (data.fatal) { fail(new Error(data.fatal)); return; }
+    const p = pending.get(data.id);
+    if (!p) return;
+    if (data.chunk) {
+      p.size += data.chunk.byteLength;
+      if (p.size > mrsPlainExportLimit) { fail(new Error('Text export exceeds the browser limit')); return; }
+      p.chunks.push(data.chunk);
+      return;
+    }
+    pending.delete(data.id);
+    if (data.error) p.reject(new Error(data.error));
+    else if (p.action === 'export') p.resolve(new Blob(p.chunks,{type:'text/plain;charset=utf-8'}));
+    else p.resolve(data.result);
+  };
+  return {
+    close: () => fail(new DOMException('Preview closed','AbortError')),
+    call: (action, data = {}, transfer = []) => new Promise((resolve,reject) => {
+      if (closed) { reject(new Error('Browser MRS decoder is closed')); return; }
+      const id = ++next;
+      pending.set(id,{action,resolve,reject,chunks:[],size:0});
+      try { w.postMessage({id,action,...data},transfer); }
+      catch (err) { pending.delete(id); reject(err); }
+    })
+  };
+}
+
+async function readMRSBlob(response) {
+  if (!response.headers.get('Content-Type')?.startsWith('application/octet-stream') || !response.body) {
+    throw new Error('Unexpected ruleset download response');
+  }
+  const reader = response.body.getReader(), chunks = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const {value,done} = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > mrsPreviewLimit) { await reader.cancel(); throw new Error('MRS exceeds the 16 MiB transfer limit'); }
+      chunks.push(value);
+    }
+    if (size === 0) throw new Error('The ruleset is empty');
+    return new Blob(chunks,{type:'application/octet-stream'});
+  } finally { reader.releaseLock(); }
+}
+
+function downloadPreviewBlob(blob, name) {
+  const url = URL.createObjectURL(blob), a = document.createElement('a');
+  a.href = url; a.download = name; document.body.append(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
+
 async function openPreviewModal(selector, displayName) {
   const modal = document.getElementById('modal-container');
   const dialog = document.createElement('section');
@@ -3581,6 +3647,11 @@ async function openPreviewModal(selector, displayName) {
     <div class="flex items-center justify-between gap-2"><h3 id="preview-title" class="min-w-0 break-all font-semibold text-sm"></h3>
       <button id="modal-preview-close" aria-label="Close preview" class="h-11 px-4">&times;</button></div>
     <p id="preview-summary" class="text-xs text-zinc-300"></p>
+    <label id="preview-source-label" class="text-sm" hidden>Snapshot source
+      <select id="preview-source" class="h-10 ml-2 max-w-full bg-zinc-900 border border-zinc-700 rounded">
+        <option value="">From publisher</option><option value="file">Cached file on router</option>
+      </select>
+    </label>
     <label class="text-sm">Search all rules
       <input id="preview-search" type="search" maxlength="128" class="block h-11 w-full mt-1 px-2 bg-zinc-900 border border-zinc-700 rounded" placeholder="Domain, address, or rule"></label>
     <div id="preview-status" role="status" class="text-sm" aria-live="polite"></div>
@@ -3591,6 +3662,9 @@ async function openPreviewModal(selector, displayName) {
       <button id="preview-next" class="h-11 px-3 rounded bg-zinc-800 disabled:opacity-50">Next</button>
       <button id="preview-copy-btn" class="h-11 px-3 rounded bg-zinc-800 disabled:opacity-50">Copy page</button>
       <button id="preview-download-btn" class="h-11 px-3 rounded bg-zinc-800 disabled:opacity-50">Download full .txt</button>
+      <button id="preview-mrs-download" class="h-11 px-3 rounded bg-zinc-800" hidden>Download original .mrs</button>
+      <button id="preview-mrs-open" class="h-11 px-3 rounded bg-zinc-800">Open local .mrs</button>
+      <input id="preview-mrs-file" type="file" accept=".mrs,application/octet-stream" hidden>
     </div>`;
   modal.replaceChildren(dialog);
   modal.classList.remove('hidden');
@@ -3605,7 +3679,22 @@ async function openPreviewModal(selector, displayName) {
   const search = el('preview-search'), list = el('preview-rules-pre'), status = el('preview-status');
   const prev = el('preview-prev'), next = el('preview-next'), copy = el('preview-copy-btn'), download = el('preview-download-btn');
   let page = null, version = '', pending, timer, requestNumber = 0, downloading = false;
-  const dispose = () => {clearTimeout(timer); pending?.abort(); lifetime.abort(); changes.disconnect();};
+  let sourceRequest, backend, worker, mode = '', rawBlob, mrsSource = '', localFile;
+  const sourceChoice = el('preview-source');
+  const configured = state.local?.rule_providers?.find(p => p.name === selector.provider);
+  el('preview-source-label').hidden = !(configured?.type === 'http' && configured.cache_exists
+    && (configured.format === 'mrs' || /[.]mrs$/i.test(configured.path || '') || /[.]mrs$/i.test(configured.url || '')));
+  const rawDownload = el('preview-mrs-download');
+  const upload = el('preview-mrs-file');
+  const reset = () => {
+    sourceRequest?.abort(); worker?.close(); worker = null;
+    backend = null; rawBlob = null; rawDownload.hidden = true; version = ''; mode = '';
+  };
+  const dispose = () => {
+    clearTimeout(timer); pending?.abort(); lifetime.abort(); reset(); changes.disconnect();
+    page = null; localFile = undefined;
+    if (modal.onclick === close) modal.onclick = null;
+  };
   const changes = new MutationObserver(() => {if (dialog.parentNode !== modal) dispose();});
   changes.observe(modal, {childList:true});
   const close = () => {
@@ -3622,11 +3711,69 @@ async function openPreviewModal(selector, displayName) {
     prev.disabled = busy || !page || page.offset === 0;
     next.disabled = busy || !page || page.offset + page.rules.length >= page.matched;
     copy.disabled = busy || !page?.rules.length;
-    download.disabled = busy || downloading || !version;
+    download.disabled = busy || downloading || (mode === 'mrs' ? !worker : !version);
+  }
+  rawDownload.onclick = () => { if (rawBlob) downloadPreviewBlob(rawBlob, 'miru-rules.mrs'); };
+  el('preview-mrs-open').onclick = () => upload.click();
+  function switchSource(file) {
+    ++requestNumber; clearTimeout(timer); pending?.abort(); reset();
+    page = null; localFile = file; search.value = ''; list.textContent = '';
+    el('preview-summary').textContent = '';
+    load(0);
+  }
+  sourceChoice.onchange = () => switchSource(undefined);
+  upload.onchange = () => {
+    const file = upload.files[0]; upload.value = '';
+    if (file) switchSource(file);
+  };
+  function chooseBackend() {
+    if (backend) return backend;
+    const controller = new AbortController();
+    sourceRequest = controller;
+    const current = () => active() && !controller.signal.aborted;
+    backend = (async () => {
+      let blob, source;
+      if (localFile) {
+        if (localFile.size === 0 || localFile.size > mrsPreviewLimit) throw new Error('Local MRS must be between 1 byte and 16 MiB');
+        blob = localFile; source = 'device';
+      } else {
+        const chosen = sourceChoice.value;
+        const response = await fetch('/api/rules/preview/mrs',{
+          method:'POST', headers:{'Content-Type':'application/json'}, signal:controller.signal,
+          body:JSON.stringify(chosen ? {...selector, source:chosen} : selector)
+        });
+        // The guarded legacy route can still display text/YAML from a
+        // publisher that does not support a verifiable raw snapshot.
+        const framing = response.status === 502 &&
+          (await response.clone().json().catch(() => ({}))).code === 'raw_framing_unsupported';
+        if ((response.status === 415 || framing) && !chosen) {
+          await response.body?.cancel();
+          if (!current()) throw new DOMException('Preview source changed','AbortError');
+          mode = 'server';
+          return mode;
+        }
+        await previewResponse(response);
+        source = response.headers.get('X-Miru-MRS-Source');
+        blob = await readMRSBlob(response);
+      }
+      if (!current()) throw new DOMException('Preview source changed','AbortError');
+      rawBlob = blob; rawDownload.hidden = false;
+      mrsSource = source === 'device' ? 'File on this device' : source === 'local' ? 'File on router' : 'File from publisher';
+      mode = 'mrs';
+      if (typeof Worker !== 'function' || typeof WebAssembly !== 'object') throw new Error('This browser cannot open the MRS. Download the original and open it on a computer.');
+      const bytes = await blob.arrayBuffer();
+      if (!current()) throw new DOMException('Preview source changed','AbortError');
+      const decoder = openMRSWorker(); worker = decoder;
+      try { await decoder.call('open',{bytes},[bytes]); }
+      catch (err) { decoder.close(); if (worker === decoder) worker = null; throw err; }
+      return 'mrs';
+    })();
+    return backend;
   }
   function showError(err) {
     if (!active() || err.name === 'AbortError') return;
     page = null; list.textContent = ''; version = ''; controls(true);
+    el('preview-summary').textContent = mode === 'mrs' ? mrsSource : '';
     const heading = document.createElement('div'), detail = document.createElement('div');
     heading.textContent = err.status === 409 ? 'Selection is stale' : 'Failed to load rule preview';
     detail.textContent = err.message;
@@ -3640,7 +3787,7 @@ async function openPreviewModal(selector, displayName) {
       };
     } else {
       retry.id = 'preview-retry'; retry.textContent = err.status === 409 ? 'Reopen from first page' : 'Retry';
-      retry.onclick = () => openPreviewModal(selector, displayName);
+      retry.onclick = () => { if (localFile || sourceChoice.value) { reset(); load(0); } else openPreviewModal(selector, displayName); };
     }
     status.replaceChildren(heading, detail, retry);
   }
@@ -3653,10 +3800,15 @@ async function openPreviewModal(selector, displayName) {
     if (version) options.version = version;
     controls(true); status.textContent = 'Loading rules…';
     try {
-      const result = await API.previewRule(selector, options, pending.signal);
+      const selected = await chooseBackend();
       if (!active() || number !== requestNumber) return;
-      page = result; version = result.version;
-      el('preview-summary').textContent = `${result.source === 'inline' ? 'Inline' : result.source === 'local' ? 'Local' : 'Remote'} · ${result.type} · ${result.count.toLocaleString()} rules`;
+      const result = selected === 'mrs'
+        ? await worker.call('page',{search:options.search || '',offset,limit:500})
+        : await API.previewRule(selector, options, pending.signal);
+      if (!active() || number !== requestNumber) return;
+      page = result; version = result.version || '';
+      const origin = selected === 'mrs' ? mrsSource : result.source === 'inline' ? 'Inline' : result.source === 'local' ? 'Local' : 'Remote';
+      el('preview-summary').textContent = `${origin} · ${result.type} · ${result.count.toLocaleString()} rules`;
       list.textContent = result.rules.join('\n');
       el('preview-rules-container').scrollTop = 0;
       status.textContent = result.rules.length
@@ -3687,31 +3839,36 @@ async function openPreviewModal(selector, displayName) {
     } catch { if (active()) showToast('Could not copy this page','error'); }
   };
   download.onclick = async () => {
-    if (!version || downloading) return;
+    if ((mode === 'mrs' ? !worker : !version) || downloading) return;
     downloading = true; download.disabled = true;
-    const pinned = version;
+    const pinned = version, pinnedWorker = worker, source = sourceRequest;
+    const current = () => active() && sourceRequest === source;
     try {
       const name = 'miru-rules.txt';
+      if (pinnedWorker) {
+        const blob = await pinnedWorker.call('export');
+        if (current() && worker === pinnedWorker) downloadPreviewBlob(blob,name);
+        return;
+      }
       const handle = window.showSaveFilePicker
         ? await window.showSaveFilePicker({suggestedName:name,types:[{description:'Rules list',accept:{'text/plain':['.txt']}}]}) : null;
-      if (!active()) return;
-      const response = await API.exportRule(selector, pinned, lifetime.signal);
+      if (!current()) return;
+      const response = await API.exportRule(selector, pinned, source.signal);
       if (handle) {
         const output = await handle.createWritable();
-        await response.body.pipeTo(output,{signal:lifetime.signal});
+        await response.body.pipeTo(output,{signal:source.signal});
       } else {
         // Browsers without streaming file handles download one bounded blob;
         // it is never converted to a string or inserted into the page.
         const blob = await response.blob();
-        if (!active()) return;
-        const url = URL.createObjectURL(blob), a = document.createElement('a');
-        a.href = url; a.download = name; document.body.append(a); a.click(); a.remove();
-        setTimeout(() => URL.revokeObjectURL(url), 30000);
+        if (!current()) return;
+        downloadPreviewBlob(blob,name);
       }
     } catch (err) {
+      if (!current()) return;
       if (err.status === 409) showError(err);
-      else if (active() && err.name!=='AbortError') showToast(err.message || 'Download failed','error');
-    } finally { downloading = false; if (active()) download.disabled = !version; }
+      else if (err.name!=='AbortError') showToast(err.message || 'Download failed','error');
+    } finally { downloading = false; if (active()) controls(false); }
   };
   await load(0);
 }

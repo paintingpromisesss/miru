@@ -19,7 +19,8 @@ trap 'rm -rf "$work"' EXIT
 trap 'exit 1' HUP INT TERM
 cp -R cmd internal go.mod go.sum "$work/"
 mkdir "$work/web"
-cp web/embed.go web/index.html web/tailwind.css web/bundle-css.cjs web/package.json web/package-lock.json "$work/web/"
+cp web/embed.go web/mrs_assets.go web/index.html web/tailwind.css web/bundle-css.cjs web/package.json web/package-lock.json "$work/web/"
+cp -R web/mrs-assets "$work/web/"
 cd "$work"
 npm_config_engine_strict=true npm --prefix web ci --ignore-scripts --no-audit --no-fund --include=dev
 web/node_modules/.bin/tailwindcss -i web/tailwind.css -o "$work/tailwind.min.css" --content web/index.html --minify

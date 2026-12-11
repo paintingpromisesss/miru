@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"miru/internal/catalog"
+	"miru/web"
 
 	"miru/internal/server"
 )
@@ -129,6 +130,7 @@ func main() {
 
 	mux := http.NewServeMux()
 	srv.RegisterRoutes(mux)
+	web.RegisterMRSAssets(mux)
 
 	addr := access.listenAddr
 	fmt.Printf("Miru %s listening on http://%s (config: %s)\n", AppVersion, addr, *configPath)

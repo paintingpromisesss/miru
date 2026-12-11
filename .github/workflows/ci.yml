@@ -26,6 +26,7 @@ jobs:
       - run: npm --prefix web ci --ignore-scripts --no-audit --no-fund
       - run: web/node_modules/.bin/playwright install --with-deps chromium
       - run: node web/check-ui.cjs
+      - run: sh scripts/build-mrs-wasm.sh --check
       - run: sh -n scripts/install.sh && sh -n scripts/miru.init
       - name: Offline Go regression and static analysis
         env:
@@ -35,7 +36,9 @@ jobs:
           go test -short -race -count=1 -cover ./...
           go vet ./...
       - name: Offline Chromium fixture
-        run: node web/browser-smoke.cjs
+        run: |
+          node web/browser-smoke.cjs
+          node web/mrs-browser-smoke.cjs
   build-linux:
     name: Release build (${{ matrix.arch }})
     runs-on: ubuntu-24.04

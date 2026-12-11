@@ -56,8 +56,14 @@ func serveRulesetResult(w http.ResponseWriter, r *http.Request, req RulePreviewR
 	if ctx.Err() != nil {
 		return
 	}
-	version := src.version(req)
 	w.Header().Set("Cache-Control", "no-store")
+	// The browser uses this only for its text/inline fallback. The selected
+	// file/remote source may have become MRS since the preceding type probe.
+	if r.Header.Get("X-Miru-Preview-Client") == "no-mrs" && (src.declaredMRS || isPreviewBinary(src.data)) {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "Source is now MRS; reopen the preview to process it on this device", "code": "source_changed"})
+		return
+	}
+	version := src.version(req)
 	if req.Version != "" && req.Version != version {
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "Ruleset source changed; reopen the preview", "code": "source_changed"})
 		return

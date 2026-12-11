@@ -7,11 +7,7 @@ import (
 	"go4.org/netipx"
 )
 
-func walkIPRanges(w *wire, sink *ruleSink) error {
-	ranges, err := w.table(32, maxPreviewRules)
-	if err != nil {
-		return err
-	}
+func walkIPRanges(ranges []byte, sink *ruleSink) error {
 	if len(ranges) > 0 {
 		sink.reserve(len(ranges) / 32)
 	}

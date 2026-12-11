@@ -223,3 +223,22 @@ rule-providers:
 		t.Fatal("upstream did not receive the preview request")
 	}
 }
+
+func TestPreviewRedirectOmitsPreviousSourceFromReferer(t *testing.T) {
+	from, err := http.NewRequest("GET", "https://publisher.example/private/fixture?revision=fixture", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	to, err := http.NewRequest("GET", "https://mirror.example/list.mrs", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// net/http sets Referer before invoking CheckRedirect.
+	to.Header.Set("Referer", from.URL.String())
+	if err := checkPreviewRedirect(to, []*http.Request{from}); err != nil {
+		t.Fatal(err)
+	}
+	if to.Header.Get("Referer") != "" {
+		t.Fatal("redirect forwarded the previous provider URL")
+	}
+}

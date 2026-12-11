@@ -42,12 +42,12 @@ func (w *wire) table(width, max int) ([]byte, error) {
 	}
 	return w.take(int(n) * width)
 }
-func rawWire(ctx context.Context, data []byte, allowRaw bool) (wire, error) {
+func rawWire(ctx context.Context, data []byte, allowRaw bool, lim decodeLimits) (wire, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if allowRaw && bytes.HasPrefix(data, MagicBytes[:3]) {
-		if len(data) > maxPreviewMemory {
+		if len(data) > lim.wire {
 			return nil, errors.New("MRS wire size exceeds preview limit")
 		}
 		return data, nil
@@ -56,10 +56,10 @@ func rawWire(ctx context.Context, data []byte, allowRaw bool) (wire, error) {
 	if err := frame.Decode(data); err != nil {
 		return nil, fmt.Errorf("read zstd frame: %w", err)
 	}
-	if frame.HasFCS && frame.FrameContentSize > maxPreviewMemory {
+	if frame.HasFCS && frame.FrameContentSize > uint64(lim.wire) {
 		return nil, errors.New("MRS wire size exceeds preview limit")
 	}
-	dec, err := zstd.NewReader(bytes.NewReader(data), zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(maxPreviewMemory), zstd.WithDecoderMaxWindow(maxPreviewMemory))
+	dec, err := zstd.NewReader(bytes.NewReader(data), zstd.WithDecoderConcurrency(1), zstd.WithDecoderLowmem(true), zstd.WithDecodeBuffersBelow(0), zstd.WithDecoderMaxMemory(uint64(lim.window)), zstd.WithDecoderMaxWindow(uint64(lim.window)))
 	if err != nil {
 		return nil, err
 	}
@@ -77,13 +77,13 @@ func rawWire(ctx context.Context, data []byte, allowRaw bool) (wire, error) {
 			return nil, err
 		}
 		n, readErr := dec.Read(chunk[:])
-		if n > maxPreviewMemory-len(out) {
+		if n > lim.wire-len(out) {
 			return nil, errors.New("MRS wire size exceeds preview limit")
 		}
 		if need := len(out) + n; need > cap(out) {
 			// Once a block has decoded, the declared size still takes effect only
 			// gradually; limited growth prevents over-reserving on truncated input.
-			size := min(maxPreviewMemory, max(need, capHint, 2*cap(out)))
+			size := min(lim.wire, max(need, capHint, 2*cap(out)))
 			tmp := make([]byte, len(out), size)
 			copy(tmp, out)
 			out = tmp
@@ -101,6 +101,8 @@ func rawWire(ctx context.Context, data []byte, allowRaw bool) (wire, error) {
 type ruleSink struct {
 	ctx          context.Context
 	visit        func(string) error
+	borrowed     func([]byte) error // valid only until the callback returns
+	limits       *decodeLimits
 	collect      bool
 	rules        []string
 	count, bytes int
@@ -119,11 +121,19 @@ func (s *ruleSink) emit(p []byte) error {
 	if err := s.ctx.Err(); err != nil {
 		return err
 	}
-	if s.count >= maxPreviewRules || len(p) > maxPreviewMemory-s.bytes {
+	lim := s.limits
+	if lim == nil {
+		lim = &nativeLimits
+	}
+	size := len(p)
+	if lim.includeNewline {
+		size++
+	}
+	if s.count >= lim.rules || size > lim.expanded-s.bytes {
 		return errors.New("expanded MRS exceeds preview limit")
 	}
 	s.count++
-	s.bytes += len(p)
+	s.bytes += size
 	if s.collect {
 		if len(p) > s.slab.Cap()-s.slab.Len() {
 			s.slab.Reset()
@@ -132,6 +142,8 @@ func (s *ruleSink) emit(p []byte) error {
 		start := s.slab.Len()
 		s.slab.Write(p)
 		s.rules = append(s.rules, s.slab.String()[start:])
+	} else if s.borrowed != nil {
+		return s.borrowed(p)
 	} else if s.visit != nil {
 		return s.visit(string(p))
 	}
@@ -148,54 +160,96 @@ func collectMRS(data []byte, allowRaw bool) (*DecodedRuleSet, error) {
 	}
 	return &DecodedRuleSet{Type: kind, Count: declared, Rules: sink.rules}, nil
 }
-func walkMRS(ctx context.Context, data []byte, allowRaw bool, sink *ruleSink) (RuleType, int, error) {
-	w, err := rawWire(ctx, data, allowRaw)
+
+// Limits for the existing native/materializing APIs remain independent of the browser.
+type decodeLimits struct {
+	wire, window, labels, rules, expanded int
+	includeNewline                        bool
+}
+
+var nativeLimits = decodeLimits{wire: maxPreviewMemory, window: maxPreviewMemory, labels: maxPreviewMemory / 8, rules: maxPreviewRules, expanded: maxPreviewMemory}
+
+type compactSet struct {
+	kind     RuleType
+	declared int
+	domains  *domainSet
+	ranges   []byte
+	limits   decodeLimits
+}
+
+func parseMRS(ctx context.Context, data []byte, allowRaw bool, lim decodeLimits) (*compactSet, error) {
+	w, err := rawWire(ctx, data, allowRaw, lim)
 	if err != nil {
-		return "", 0, err
+		return nil, err
 	}
 	header, err := w.take(5)
 	if err != nil {
-		return "", 0, err
+		return nil, err
 	}
 	if !bytes.Equal(header[:3], MagicBytes[:3]) {
-		return "", 0, ErrInvalidMagic
+		return nil, ErrInvalidMagic
 	}
 	if header[3] != MagicBytes[3] {
-		return "", 0, ErrInvalidVersion
+		return nil, ErrInvalidVersion
 	}
 	count, err := w.u64()
 	if err != nil {
-		return "", 0, err
+		return nil, err
 	}
-	if count > maxPreviewRules {
-		return "", 0, errors.New("MRS count exceeds preview limit")
+	if count > uint64(lim.rules) {
+		return nil, errors.New("MRS count exceeds preview limit")
 	}
-	if _, err = w.table(1, maxPreviewMemory); err != nil {
-		return "", 0, err
+	if _, err = w.table(1, lim.wire); err != nil {
+		return nil, err
 	}
 	version, err := w.take(1)
 	if err != nil {
-		return "", 0, err
+		return nil, err
 	}
 	if version[0] != 1 {
-		return "", 0, ErrInvalidVersion
+		return nil, ErrInvalidVersion
 	}
-	var kind RuleType
+	ds := &compactSet{declared: int(count), limits: lim}
 	switch header[4] {
 	case 0:
-		kind = TypeDomain
-		err = walkDomains(&w, sink)
+		ds.kind = TypeDomain
+		ds.domains, err = readDomainSet(ctx, &w, lim)
 	case 1:
-		kind = TypeIPCIDR
-		err = walkIPRanges(&w, sink)
+		ds.kind = TypeIPCIDR
+		ds.ranges, err = w.table(32, lim.rules)
+		if err == nil && len(ds.ranges) == 0 {
+			err = errors.New("empty MRS IP range table")
+		}
 	default:
-		return "", 0, fmt.Errorf("%w: %d", ErrInvalidBehavior, header[4])
+		return nil, fmt.Errorf("%w: %d", ErrInvalidBehavior, header[4])
 	}
+	if err != nil {
+		return nil, err
+	}
+	if len(w) != 0 {
+		return nil, errors.New("unexpected trailing MRS data")
+	}
+	return ds, ctx.Err()
+}
+
+func (d *compactSet) walk(sink *ruleSink) error {
+	if err := sink.ctx.Err(); err != nil {
+		return err
+	}
+	sink.limits = &d.limits
+	if d.kind == TypeIPCIDR {
+		return walkIPRanges(d.ranges, sink)
+	}
+	return d.domains.walk(sink)
+}
+
+func walkMRS(ctx context.Context, data []byte, allowRaw bool, sink *ruleSink) (RuleType, int, error) {
+	ds, err := parseMRS(ctx, data, allowRaw, nativeLimits)
 	if err != nil {
 		return "", 0, err
 	}
-	if len(w) != 0 {
-		return "", 0, errors.New("unexpected trailing MRS data")
+	if err = ds.walk(sink); err != nil {
+		return "", 0, err
 	}
-	return kind, int(count), ctx.Err()
+	return ds.kind, ds.declared, ctx.Err()
 }

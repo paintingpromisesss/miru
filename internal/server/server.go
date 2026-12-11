@@ -86,6 +86,7 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	api.HandleFunc("/api/providers/refresh", s.traceProviderRefresh(s.handleProviderRefresh))
 	api.HandleFunc("/api/rules", s.guardMutation(s.handleRules))
 	api.HandleFunc("/api/rules/preview", s.handleRulePreview)
+	api.HandleFunc("/api/rules/preview/mrs", s.handleMRSTransport)
 	api.HandleFunc("/api/rules/preview/export", s.handleRulePreview)
 	api.HandleFunc("/api/inline-rulesets", s.guardMutation(s.handleInlineRulesets))
 	api.HandleFunc("/api/proxy-groups", s.guardMutation(s.handleProxyGroups))

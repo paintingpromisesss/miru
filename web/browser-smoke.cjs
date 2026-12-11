@@ -12,7 +12,7 @@ const provider={name:'spotify-domain',type:'http',url_configured:true,url:secret
 const weirdName='sub<span data-miru-fixture>&"\'';
 const weirdProvider={name:weirdName,type:'http',url_configured:true,url:secretProxyUrl,path:'./proxy_providers/weird.yaml',interval:3600,filter:'HK|SG',health_check:{enable:true,url_configured:true,url:secretHealthUrl,interval:300,timeout:5000,lazy:true,expected_status:'200/204'}};
 let installed=true, routed=true, lastProviderBody=null, lastRuleBody=null, lastAddBody=null, lastDomainBody=null, globalQuic=false;
-let lastPreviewBody=null, lastPreviewOrigin='', previewStale=false, previewRequests=0, previewGets=0;
+let lastPreviewBody=null, lastPreviewOrigin='', previewStale=false, previewRequests=0, previewGets=0, probeCount=0;
 const previewRows=['+.fixture.example', ...Array.from({length:500},(_,i)=>'page-row-'+i), 'beyond-first-page.example'];
 let lastExportBody=null, releaseHeldPreview;
 let previewWasHeld; const heldPreviewStarted = new Promise(resolve => { previewWasHeld=resolve; });
@@ -72,8 +72,10 @@ const server=http.createServer((req,res)=>{
  if(p==='/api/domains'&&req.method==='POST'){
    let body='';req.on('data',c=>body+=c);req.on('end',()=>{lastDomainBody=JSON.parse(body);res.end('{"status":"ok"}');});return;
  }
+ if(p==='/api/rules/preview/mrs'){probeCount++;res.statusCode=probeCount===1?502:415;return res.end(probeCount===1?'{"code":"raw_framing_unsupported"}':'{"error":"not MRS"}');}
  if(p==='/api/rules/preview/export'){
    assert.equal(req.method,'POST');
+   assert.equal(req.headers['x-miru-preview-client'],'no-mrs');
    let body='';req.on('data',c=>body+=c);req.on('end',()=>{
      lastExportBody=JSON.parse(body);
      res.setHeader('Content-Type','text/plain; charset=utf-8');
@@ -83,6 +85,7 @@ const server=http.createServer((req,res)=>{
  }
  if(p==='/api/rules/preview'){
    if(req.method!=='POST'){previewGets++;res.statusCode=405;return res.end('{"error":"POST only"}');}
+   assert.equal(req.headers['x-miru-preview-client'],'no-mrs');
    let body='';req.on('data',c=>body+=c);req.on('end',()=>{
      lastPreviewBody=JSON.parse(body);lastPreviewOrigin=req.headers.origin||'';previewRequests++;
      if(lastPreviewBody.search==='hold-request') {

@@ -67,6 +67,8 @@ func newPublicPreviewClient(resolve previewResolver, dial previewDial) *http.Cli
 }
 
 func checkPreviewRedirect(req *http.Request, via []*http.Request) error {
+	// net/http otherwise sends the previous URL (including subscription path/query) to the mirror.
+	req.Header.Del("Referer")
 	if len(via) >= previewRedirects {
 		return errors.New("preview redirect limit exceeded")
 	}

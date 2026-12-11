@@ -59,6 +59,10 @@ func TestAdminPolicyOnCatalogRefreshAndPreview(t *testing.T) {
 		wantStatus                           int
 		wantCalls                            int32
 	}{
+		{"raw MRS without password", http.MethodPost, "/api/rules/preview/mrs", "", "", http.StatusUnauthorized, 0},
+		{"raw MRS without origin", http.MethodPost, "/api/rules/preview/mrs", "", "fixture", http.StatusForbidden, 0},
+		{"raw MRS with foreign origin", http.MethodPost, "/api/rules/preview/mrs", "http://other.invalid", "fixture", http.StatusForbidden, 0},
+		{"raw MRS with trusted origin and no selector", http.MethodPost, "/api/rules/preview/mrs", "http://127.0.0.1:8787", "fixture", http.StatusBadRequest, 0},
 		{"provider update unauthenticated", http.MethodPost, "/api/providers/refresh", "", "", http.StatusUnauthorized, 0},
 		{"provider update without origin", http.MethodPost, "/api/providers/refresh", "", "fixture", http.StatusForbidden, 0},
 		{"provider update with foreign origin", http.MethodPost, "/api/providers/refresh", "http://other.invalid", "fixture", http.StatusForbidden, 0},
