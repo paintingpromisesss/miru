@@ -2,26 +2,27 @@ package config
 
 import (
 	"fmt"
+	"reflect"
 	"strings"
 
 	"gopkg.in/yaml.v3"
 )
 
 type ProxyGroupEntry struct {
-	Name          string   `json:"name" yaml:"name"`
-	Type          string   `json:"type" yaml:"type"`
-	Proxies       []string `json:"proxies,omitempty" yaml:"proxies,omitempty"`
-	Use           []string `json:"use,omitempty" yaml:"use,omitempty"`
-	URL           string   `json:"url,omitempty" yaml:"url,omitempty"`
-	Interval      int      `json:"interval,omitempty" yaml:"interval,omitempty"`
-	Tolerance     int      `json:"tolerance" yaml:"tolerance"`
-	IncludeAllProxies *bool `json:"include_all_proxies,omitempty" yaml:"include-all-proxies,omitempty"`
-	IncludeAllProviders *bool `json:"include_all_providers,omitempty" yaml:"include-all-providers,omitempty"`
-	Lazy          *bool    `json:"lazy,omitempty" yaml:"lazy,omitempty"`
-	Strategy      string   `json:"strategy,omitempty" yaml:"strategy,omitempty"`
-	DisableUDP    *bool    `json:"disable_udp,omitempty" yaml:"disable-udp,omitempty"`
-	Filter        string   `json:"filter,omitempty" yaml:"filter,omitempty"`
-	ExcludeFilter string   `json:"exclude_filter,omitempty" yaml:"exclude-filter,omitempty"`
+	Name                string   `json:"name" yaml:"name"`
+	Type                string   `json:"type" yaml:"type"`
+	Proxies             []string `json:"proxies,omitempty" yaml:"proxies,omitempty"`
+	Use                 []string `json:"use,omitempty" yaml:"use,omitempty"`
+	URL                 string   `json:"url,omitempty" yaml:"url,omitempty"`
+	Interval            int      `json:"interval,omitempty" yaml:"interval,omitempty"`
+	Tolerance           *int     `json:"tolerance,omitempty" yaml:"tolerance,omitempty"`
+	IncludeAllProxies   *bool    `json:"include_all_proxies,omitempty" yaml:"include-all-proxies,omitempty"`
+	IncludeAllProviders *bool    `json:"include_all_providers,omitempty" yaml:"include-all-providers,omitempty"`
+	Lazy                *bool    `json:"lazy,omitempty" yaml:"lazy,omitempty"`
+	Strategy            string   `json:"strategy,omitempty" yaml:"strategy,omitempty"`
+	DisableUDP          *bool    `json:"disable_udp,omitempty" yaml:"disable-udp,omitempty"`
+	Filter              string   `json:"filter,omitempty" yaml:"filter,omitempty"`
+	ExcludeFilter       string   `json:"exclude_filter,omitempty" yaml:"exclude-filter,omitempty"`
 }
 
 func (e *YAMLEditor) GetProxyGroupEntries() []ProxyGroupEntry {
@@ -97,114 +98,151 @@ func appendUniqueProxy(names *[]string, seen map[string]bool, n string) {
 	}
 }
 
-func (e *YAMLEditor) AddProxyGroup(entry ProxyGroupEntry) error {
-	e.mu.Lock()
-	defer e.mu.Unlock()
+// Nil fields, including JSON null, do not change stored keys.
+type ProxyGroupPatch struct {
+	Name                *string   `json:"name" yaml:"name,omitempty"`
+	Type                *string   `json:"type" yaml:"type,omitempty"`
+	Proxies             *[]string `json:"proxies" yaml:"proxies,omitempty"`
+	Use                 *[]string `json:"use" yaml:"use,omitempty"`
+	URL                 *string   `json:"url" yaml:"url,omitempty"`
+	Interval            *int      `json:"interval" yaml:"interval,omitempty"`
+	Tolerance           *int      `json:"tolerance" yaml:"tolerance,omitempty"`
+	IncludeAllProxies   *bool     `json:"include_all_proxies" yaml:"include-all-proxies,omitempty"`
+	IncludeAllProviders *bool     `json:"include_all_providers" yaml:"include-all-providers,omitempty"`
+	Lazy                *bool     `json:"lazy" yaml:"lazy,omitempty"`
+	Strategy            *string   `json:"strategy" yaml:"strategy,omitempty"`
+	DisableUDP          *bool     `json:"disable_udp" yaml:"disable-udp,omitempty"`
+	Filter              *string   `json:"filter" yaml:"filter,omitempty"`
+	ExcludeFilter       *string   `json:"exclude_filter" yaml:"exclude-filter,omitempty"`
+}
 
-	if strings.TrimSpace(entry.Name) == "" {
-		return fmt.Errorf("proxy group name cannot be empty")
-	}
-	if strings.TrimSpace(entry.Type) == "" {
-		entry.Type = "select"
-	}
-
-	section := e.ensureSection("proxy-groups", yaml.SequenceNode, "!!seq")
-	if section.Kind != yaml.SequenceNode {
-		section.Kind = yaml.SequenceNode
-		section.Tag = "!!seq"
-	}
-
-	// Check if already exists
+func findGroup(section *yaml.Node, name string) *yaml.Node {
 	for _, item := range section.Content {
 		if item.Kind == yaml.MappingNode {
-			for j := 0; j+1 < len(item.Content); j += 2 {
-				if item.Content[j].Value == "name" && strings.EqualFold(item.Content[j+1].Value, entry.Name) {
-					return fmt.Errorf("proxy group %q already exists", entry.Name)
-				}
+			if node, _ := mappingValue(item, "name"); node != nil && strings.EqualFold(node.Value, name) {
+				return item
 			}
 		}
 	}
-
-	// Marshal entry to yaml.Node
-	raw, err := yaml.Marshal(entry)
-	if err != nil {
-		return fmt.Errorf("marshal proxy group: %w", err)
-	}
-	var docNode yaml.Node
-	if err := yaml.Unmarshal(raw, &docNode); err != nil || len(docNode.Content) == 0 {
-		return fmt.Errorf("unmarshal proxy group node: %w", err)
-	}
-
-	section.Content = append(section.Content, docNode.Content[0])
 	return nil
 }
 
-func (e *YAMLEditor) UpdateProxyGroup(name string, entry ProxyGroupEntry) error {
+func (e *YAMLEditor) AddProxyGroup(patch ProxyGroupPatch) error {
+	_, err := e.patchProxyGroup("", patch)
+	return err
+}
+
+func (e *YAMLEditor) UpdateProxyGroup(name string, patch ProxyGroupPatch) (bool, error) {
+	if name == "" {
+		return false, fmt.Errorf("target proxy group name is required")
+	}
+	return e.patchProxyGroup(name, patch)
+}
+
+func (e *YAMLEditor) patchProxyGroup(name string, patch ProxyGroupPatch) (bool, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
 	section := e.readSection("proxy-groups")
-	if section == nil || section.Kind != yaml.SequenceNode {
-		return fmt.Errorf("proxy-groups section not found")
+	if section != nil && section.Kind != yaml.SequenceNode {
+		return false, fmt.Errorf("proxy-groups must be a sequence")
 	}
-
-	idx := -1
-	for i, item := range section.Content {
-		if item.Kind == yaml.MappingNode {
-			for j := 0; j+1 < len(item.Content); j += 2 {
-				if item.Content[j].Value == "name" && strings.EqualFold(item.Content[j+1].Value, name) {
-					idx = i
-					break
-				}
+	var group *yaml.Node
+	if name != "" {
+		if section != nil {
+			group = findGroup(section, name)
+		}
+		if group == nil {
+			return false, fmt.Errorf("proxy group %q not found", name)
+		}
+	} else {
+		if patch.Name == nil {
+			return false, fmt.Errorf("proxy group name cannot be empty")
+		}
+		if patch.Type == nil {
+			patch.Type = new("select")
+		}
+	}
+	if patch.Name != nil {
+		newName := strings.TrimSpace(*patch.Name)
+		if newName == "" {
+			return false, fmt.Errorf("proxy group name cannot be empty")
+		}
+		if section != nil {
+			if other := findGroup(section, newName); other != nil && other != group {
+				return false, fmt.Errorf("proxy group %q already exists", newName)
 			}
 		}
-		if idx >= 0 {
-			break
+		patch.Name = &newName
+	}
+	if patch.Type != nil {
+		typ := strings.TrimSpace(*patch.Type)
+		if typ == "" {
+			return false, fmt.Errorf("proxy group type cannot be empty")
+		}
+		patch.Type = &typ
+		if strings.EqualFold(typ, "relay") {
+			var existing struct{ Type string }
+			if group == nil || group.Decode(&existing) != nil || !strings.EqualFold(strings.TrimSpace(existing.Type), "relay") {
+				return false, fmt.Errorf("relay is only supported for existing relay groups")
+			}
+			patch.Type = nil
 		}
 	}
+	var updates yaml.Node
+	if err := updates.Encode(patch); err != nil {
+		return false, err
+	}
+	if group == nil {
+		section = e.ensureSection("proxy-groups", yaml.SequenceNode, "!!seq")
+		section.Content = append(section.Content, &updates)
+		return true, nil
+	}
+	changed := false
+	for i := 0; i < len(updates.Content); i += 2 {
+		key, next := updates.Content[i], updates.Content[i+1]
+		old, idx := mappingValue(group, key.Value)
+		if old == nil {
+			group.Content = append(group.Content, key, next)
+		} else {
+			if !patchGroupValue(old, next) {
+				continue
+			}
+			group.Content[idx+1] = next
+		}
+		changed = true
+	}
+	return changed, nil
+}
 
-	if idx < 0 {
-		return fmt.Errorf("proxy group %q not found", name)
+func patchGroupValue(old, next *yaml.Node) bool {
+	var before, after any
+	if old.Decode(&before) == nil && next.Decode(&after) == nil && reflect.DeepEqual(before, after) {
+		return false
 	}
-
-	raw, err := yaml.Marshal(entry)
-	if err != nil {
-		return fmt.Errorf("marshal updated proxy group: %w", err)
-	}
-	var docNode yaml.Node
-	if err := yaml.Unmarshal(raw, &docNode); err != nil || len(docNode.Content) == 0 {
-		return fmt.Errorf("unmarshal updated proxy group node: %w", err)
-	}
-
-	// Preserve fields not represented by the UI (include-all-proxies,
-	// empty-fallback, timeout, etc.) and comments on existing keys.
-	old := section.Content[idx]
-	next := docNode.Content[0]
-	known := map[string]bool{"name":true,"type":true,"proxies":true,"use":true,"url":true,"interval":true,"tolerance":true,"lazy":true,"strategy":true,"disable-udp":true,"filter":true,"exclude-filter":true}
-	updates := map[string]*yaml.Node{}
-	for i := 0; i+1 < len(next.Content); i += 2 {
-		updates[next.Content[i].Value] = next.Content[i+1]
-	}
-	var merged []*yaml.Node
-	for i := 0; i+1 < len(old.Content); i += 2 {
-		k, v := old.Content[i], old.Content[i+1]
-		if (k.Value == "include-all-proxies" && entry.IncludeAllProxies != nil) || (k.Value == "include-all-providers" && entry.IncludeAllProviders != nil) { known[k.Value] = true }
-		if !known[k.Value] {
-			merged = append(merged,k,v)
-			delete(updates,k.Value)
-		} else if replacement, ok := updates[k.Value]; ok {
-			replacement.HeadComment, replacement.LineComment, replacement.FootComment = v.HeadComment, v.LineComment, v.FootComment
-			merged = append(merged,k,replacement)
-			delete(updates,k.Value)
+	if old.Kind == yaml.SequenceNode && next.Kind == yaml.SequenceNode {
+		members := make(map[string][]*yaml.Node)
+		for _, item := range old.Content {
+			var name string
+			if item.Decode(&name) == nil {
+				members[name] = append(members[name], item)
+			}
+		}
+		for i, item := range next.Content {
+			if retained := members[item.Value]; len(retained) > 0 {
+				next.Content[i] = retained[0]
+				members[item.Value] = retained[1:]
+			}
 		}
 	}
-	for i := 0; i+1 < len(next.Content); i += 2 {
-		if v, ok := updates[next.Content[i].Value]; ok {
-			merged = append(merged,next.Content[i],v)
+	next.HeadComment, next.LineComment, next.FootComment = old.HeadComment, old.LineComment, old.FootComment
+	if old.Kind == next.Kind {
+		next.Anchor = old.Anchor
+		if old.ShortTag() == next.ShortTag() {
+			next.Style = old.Style
 		}
 	}
-	old.Content = merged
-	return nil
+	return true
 }
 
 func (e *YAMLEditor) DeleteProxyGroup(name string) error {

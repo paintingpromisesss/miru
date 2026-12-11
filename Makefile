@@ -1,32 +1,26 @@
-BINARY=miru
-LDFLAGS=-s -w -buildid=
-BUILD_CMD=CGO_ENABLED=0 go build -trimpath -ldflags="$(LDFLAGS)"
+LINUX_ARCHES := amd64 arm64 arm mips mipsle
+LINUX_TARGETS := $(addprefix build-linux-,$(LINUX_ARCHES))
 
-.PHONY: all build build-linux-arm64 build-linux-mipsle build-linux-mips build-linux-armv7 build-linux-amd64 clean test
+.PHONY: all build build-linux $(LINUX_TARGETS) build-linux-armv7 clean test test-offline
 
 all: build
 
 build:
-	$(BUILD_CMD) -o $(BINARY) ./cmd/miru
+	sh scripts/build.sh native
 
-build-linux-arm64:
-	GOOS=linux GOARCH=arm64 $(BUILD_CMD) -o $(BINARY)-linux-arm64 ./cmd/miru
+build-linux:
+	sh scripts/build.sh $(LINUX_ARCHES)
 
-# MT7621 / MT7628 lack hardware FPU
-build-linux-mipsle:
-	GOOS=linux GOARCH=mipsle GOMIPS=softfloat $(BUILD_CMD) -o $(BINARY)-linux-mipsle ./cmd/miru
+$(LINUX_TARGETS): build-linux-%:
+	sh scripts/build.sh $*
 
-build-linux-mips:
-	GOOS=linux GOARCH=mips GOMIPS=softfloat $(BUILD_CMD) -o $(BINARY)-linux-mips ./cmd/miru
-
-build-linux-armv7:
-	GOOS=linux GOARCH=arm GOARM=7 $(BUILD_CMD) -o $(BINARY)-linux-armv7 ./cmd/miru
-
-build-linux-amd64:
-	GOOS=linux GOARCH=amd64 $(BUILD_CMD) -o $(BINARY)-linux-amd64 ./cmd/miru
+build-linux-armv7: build-linux-arm
 
 test:
 	go test -v ./...
 
+test-offline:
+	sh scripts/test-offline.sh
+
 clean:
-	@rm -f $(BINARY) $(BINARY)-*
+	@rm -f miru miru-linux-*

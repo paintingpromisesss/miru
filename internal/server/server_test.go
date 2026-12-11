@@ -56,7 +56,7 @@ func setupTestServer(t *testing.T) (*Server, *http.ServeMux, string, string) {
 		RulesDir:   rulesDir,
 		MihomoAPI:  "http://127.0.0.1:9090",
 		ConfigPath: cfgPath,
-		Apply:func()error{return nil},
+		Apply:      func() error { return nil },
 	})
 
 	mux := http.NewServeMux()
@@ -113,10 +113,11 @@ func TestAPI_LocalAndRules(t *testing.T) {
 	}
 
 	// Test PUT /api/rules to edit rule and enable BlockQUIC
+	blockQuic := true
 	editPayload := EditRuleRequest{
 		Name:       "youtube",
 		ProxyGroup: "STABLE",
-		BlockQUIC:  true,
+		BlockQUIC:  &blockQuic,
 	}
 	editBody, _ := json.Marshal(editPayload)
 	req = httptest.NewRequest(http.MethodPut, "/api/rules", bytes.NewReader(editBody))
@@ -219,11 +220,11 @@ func TestAPI_RulePreview(t *testing.T) {
 		want     []string
 		provider string
 	}{
-		{"rules.txt", []byte("+.example.com\n"), "classical", []string{"+.example.com"}, "{}"},
-		{"rules.yaml", []byte("payload:\n  - example.com\n"), "classical", []string{"example.com"}, "{rules: {path: rules.yaml}}"},
-		{"rules.mrs", mrs, "ipcidr", []string{"192.0.2.0/24", "2001:db8::/127"}, "{}"},
-		{"rules.mrs", []byte("MRS"), "", nil, "{}"},
-		{"rules", []byte("MRS"), "", nil, "{rules: {path: rules, format: mrs}}"},
+		{"rules.txt", []byte("+.example.com\n"), "classical", []string{"+.example.com"}, "{rules: {type: file, path: ./rules/rules.txt, format: text}}"},
+		{"rules.yaml", []byte("payload:\n  - example.com\n"), "classical", []string{"example.com"}, "{rules: {type: file, path: ./rules/rules.yaml, format: yaml}}"},
+		{"rules.mrs", mrs, "ipcidr", []string{"192.0.2.0/24", "2001:db8::/127"}, "{rules: {type: file, path: ./rules/rules.mrs, format: mrs}}"},
+		{"rules.mrs", []byte("MRS"), "", nil, "{rules: {type: file, path: ./rules/rules.mrs, format: mrs}}"},
+		{"rules", []byte("MRS"), "", nil, "{rules: {type: file, path: ./rules/rules, format: mrs}}"},
 	} {
 		t.Run(tc.file+"/"+tc.kind, func(t *testing.T) {
 			cfg := strings.Replace(testYAML, "rule-providers: {}", "rule-providers: "+tc.provider, 1)
@@ -238,8 +239,7 @@ func TestAPI_RulePreview(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = os.Remove(path) })
-			rec := httptest.NewRecorder()
-			mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/rules/preview?name=rules", nil))
+			rec := requestJSON(t, mux, http.MethodPost, "/api/rules/preview", []byte(`{"provider":"rules"}`))
 			if tc.want == nil {
 				var body map[string]json.RawMessage
 				if rec.Code != http.StatusUnprocessableEntity || json.Unmarshal(rec.Body.Bytes(), &body) != nil || body["rules"] != nil || body["error"] == nil {
@@ -505,7 +505,18 @@ func TestSettingsEndpoints(t *testing.T) {
 		t.Fatalf("PUT /api/raw-rules failed: %d: %s", rec.Code, rec.Body.String())
 	}
 
-	// Move
+	// Move (keep both routes before the terminal MATCH)
+	ruleReq = map[string]interface{}{
+		"rule":  "DOMAIN-SUFFIX,example.com,PROXY",
+		"index": 1,
+	}
+	b, _ = json.Marshal(ruleReq)
+	req = httptest.NewRequest(http.MethodPost, "/api/raw-rules", bytes.NewReader(b))
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST second /api/raw-rules failed: %d: %s", rec.Code, rec.Body.String())
+	}
 	moveReq := map[string]interface{}{
 		"from": 0,
 		"to":   1,

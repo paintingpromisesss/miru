@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"strconv"
+	"strings"
 
 	"gopkg.in/yaml.v3"
 )
@@ -29,42 +30,44 @@ func (e *YAMLEditor) GetRuleProviders() []RuleProviderEntry {
 
 	var entries []RuleProviderEntry
 	for i := 0; i+1 < len(section.Content); i += 2 {
-		key := section.Content[i]
-		val := section.Content[i+1]
-		entry := RuleProviderEntry{
-			Name:     key.Value,
-			Type:     "http",
-			Behavior: "domain",
-			Format:   "mrs",
-			Interval: 86400,
-		}
-
-		if val.Kind == yaml.MappingNode {
-			for j := 0; j+1 < len(val.Content); j += 2 {
-				k := val.Content[j].Value
-				v := val.Content[j+1].Value
-				switch k {
-				case "type":
-					entry.Type = v
-				case "behavior":
-					entry.Behavior = v
-				case "format":
-					entry.Format = v
-					entry.ExplicitFormat = true
-				case "url":
-					entry.URL = v
-				case "path":
-					entry.Path = v
-				case "interval":
-					if iv, err := strconv.Atoi(v); err == nil {
-						entry.Interval = iv
-					}
-				}
-			}
-		}
-		entries = append(entries, entry)
+		entries = append(entries, ruleProviderEntryFromNode(section.Content[i], section.Content[i+1]))
 	}
 	return entries
+}
+
+func ruleProviderEntryFromNode(key, val *yaml.Node) RuleProviderEntry {
+	entry := RuleProviderEntry{
+		Name:     key.Value,
+		Type:     "http",
+		Behavior: "domain",
+		Format:   "mrs",
+		Interval: 86400,
+	}
+	if val.Kind != yaml.MappingNode {
+		return entry
+	}
+	for j := 0; j+1 < len(val.Content); j += 2 {
+		k := val.Content[j].Value
+		v := val.Content[j+1].Value
+		switch k {
+		case "type":
+			entry.Type = v
+		case "behavior":
+			entry.Behavior = v
+		case "format":
+			entry.Format = v
+			entry.ExplicitFormat = true
+		case "url":
+			entry.URL = v
+		case "path":
+			entry.Path = v
+		case "interval":
+			if iv, err := strconv.Atoi(v); err == nil {
+				entry.Interval = iv
+			}
+		}
+	}
+	return entry
 }
 
 func (e *YAMLEditor) GetRuleProviderPath(name string) string {
@@ -94,14 +97,10 @@ func (e *YAMLEditor) AddRuleProvider(entry RuleProviderEntry) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
-	section := e.ensureSection("rule-providers", yaml.MappingNode, "!!map")
-
-	for i := 0; i+1 < len(section.Content); i += 2 {
-		if section.Content[i].Value == entry.Name {
-			return fmt.Errorf("rule-provider %q already exists", entry.Name)
-		}
+	entry.Name = strings.TrimSpace(entry.Name)
+	if err := ValidateProviderName(entry.Name); err != nil {
+		return err
 	}
-
 	if entry.Type == "" {
 		entry.Type = "http"
 	}
@@ -116,6 +115,17 @@ func (e *YAMLEditor) AddRuleProvider(entry RuleProviderEntry) error {
 	}
 	if entry.Interval <= 0 {
 		entry.Interval = 86400
+	}
+	if err := ValidateRuleProvider(entry); err != nil {
+		return err
+	}
+
+	section := e.ensureSection("rule-providers", yaml.MappingNode, "!!map")
+
+	for i := 0; i+1 < len(section.Content); i += 2 {
+		if section.Content[i].Value == entry.Name {
+			return fmt.Errorf("rule-provider %q already exists", entry.Name)
+		}
 	}
 
 	nameNode := &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: entry.Name}
@@ -162,38 +172,15 @@ func (e *YAMLEditor) RemoveRuleProvider(name string) error {
 }
 
 func (e *YAMLEditor) UpdateRuleProvider(name, url, behavior, format string) error {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-
-	section := e.readSection("rule-providers")
-	if section == nil || section.Kind != yaml.MappingNode {
-		return nil
+	patch := RuleProviderPatch{}
+	if url != "" {
+		patch.URL = StringPatch{Present: true, Value: url}
 	}
-
-	for i := 0; i+1 < len(section.Content); i += 2 {
-		if section.Content[i].Value == name {
-			val := section.Content[i+1]
-			if val.Kind == yaml.MappingNode {
-				for j := 0; j+1 < len(val.Content); j += 2 {
-					k := val.Content[j].Value
-					switch k {
-					case "url":
-						if url != "" {
-							val.Content[j+1].Value = url
-						}
-					case "behavior":
-						if behavior != "" {
-							val.Content[j+1].Value = behavior
-						}
-					case "format":
-						if format != "" {
-							val.Content[j+1].Value = format
-						}
-					}
-				}
-			}
-			return nil
-		}
+	if behavior != "" {
+		patch.Behavior = StringPatch{Present: true, Value: behavior}
 	}
-	return nil
+	if format != "" {
+		patch.Format = StringPatch{Present: true, Value: format}
+	}
+	return e.PatchRuleProvider(name, patch)
 }

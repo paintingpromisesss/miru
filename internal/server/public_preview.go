@@ -2,36 +2,90 @@ package server
 
 import (
 	"context"
-	"fmt"
+	"errors"
 	"net"
 	"net/http"
 	"net/netip"
 	"time"
+
+	"miru/internal/urlpolicy"
 )
 
-var blockedNetworks = []netip.Prefix{
-	netip.MustParsePrefix("100.64.0.0/10"), netip.MustParsePrefix("192.0.0.0/24"),
-	netip.MustParsePrefix("198.18.0.0/15"), netip.MustParsePrefix("240.0.0.0/4"),
-	netip.MustParsePrefix("2001:db8::/32"), netip.MustParsePrefix("64:ff9b::/96"),
+const (
+	previewDialTimeout  = 8 * time.Second
+	previewFetchTimeout = 20 * time.Second
+	previewRedirects    = 5
+)
+
+type previewResolver func(context.Context, string, string) ([]netip.Addr, error)
+type previewDial func(context.Context, string, string) (net.Conn, error)
+
+func newPublicPreviewClient(resolve previewResolver, dial previewDial) *http.Client {
+	if resolve == nil {
+		resolve = net.DefaultResolver.LookupNetIP
+	}
+	if dial == nil {
+		dialer := &net.Dialer{Timeout: previewDialTimeout}
+		dial = dialer.DialContext
+	}
+	transport := &http.Transport{
+		Proxy:                 nil,
+		DisableKeepAlives:     true,
+		TLSHandshakeTimeout:   previewDialTimeout,
+		ResponseHeaderTimeout: previewFetchTimeout,
+		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(address)
+			if err != nil {
+				return nil, errors.New("invalid preview destination")
+			}
+			addrs, err := resolve(ctx, "ip", host)
+			if err != nil {
+				return nil, errors.New("preview destination did not resolve")
+			}
+			if err := urlpolicy.ScreenAddresses(addrs); err != nil {
+				return nil, err
+			}
+			var last error
+			for _, addr := range addrs {
+				conn, err := dial(ctx, network, net.JoinHostPort(addr.String(), port))
+				if err == nil {
+					return conn, nil
+				}
+				last = err
+			}
+			if last == nil {
+				last = errors.New("no public preview address")
+			}
+			return nil, last
+		},
+	}
+	return &http.Client{
+		Transport:     transport,
+		Timeout:       previewFetchTimeout,
+		CheckRedirect: checkPreviewRedirect,
+	}
 }
-func publicIP(ip netip.Addr)bool{
-	ip=ip.Unmap()
-	if !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast(){return false}
-	for _,p:=range blockedNetworks{if p.Contains(ip){return false}}
-	return true
+
+func checkPreviewRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= previewRedirects {
+		return errors.New("preview redirect limit exceeded")
+	}
+	if _, err := urlpolicy.ParsePublic(req.URL.String()); err != nil {
+		return err
+	}
+	if len(via) > 0 && via[len(via)-1].URL.Scheme == "https" && req.URL.Scheme != "https" {
+		return errors.New("preview redirect must not downgrade https")
+	}
+	return nil
 }
-func publicPreviewClient()*http.Client{
-	dialer:=&net.Dialer{Timeout:8*time.Second}
-	tr:=&http.Transport{DisableKeepAlives:true,TLSHandshakeTimeout:8*time.Second,DialContext:func(ctx context.Context,network,address string)(net.Conn,error){
-		host,port,err:=net.SplitHostPort(address);if err!=nil{return nil,err}
-		ips,err:=net.DefaultResolver.LookupNetIP(ctx,"ip",host);if err!=nil{return nil,err}
-		for _,ip:=range ips{if !publicIP(ip){return nil,fmt.Errorf("preview destination must be public")}}
-		var last error
-		for _,ip:=range ips{c,e:=dialer.DialContext(ctx,network,net.JoinHostPort(ip.String(),port));if e==nil{return c,nil};last=e}
-		if last==nil{last=fmt.Errorf("no public preview address")}
-		return nil,last
-	}}
-	return &http.Client{Transport:tr,Timeout:20*time.Second,CheckRedirect:func(req *http.Request,via []*http.Request)error{
-		if len(via)>=5|| (req.URL.Scheme!="https"&&req.URL.Scheme!="http")||req.URL.User!=nil{return fmt.Errorf("invalid preview redirect")};return nil
-	}}
+
+func publicPreviewClient() *http.Client {
+	return newPublicPreviewClient(nil, nil)
+}
+
+func (s *Server) previewHTTPClient() *http.Client {
+	if s.previewClient != nil {
+		return s.previewClient
+	}
+	return publicPreviewClient()
 }

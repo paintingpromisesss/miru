@@ -5,133 +5,88 @@ on:
     branches: [main]
     paths: [VERSION]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: Exact VERSION tag approved for manual same-artifact acceptance
+        required: true
 
 permissions:
-  contents: write
+  contents: read
+
+# One repository-wide writer. Never cancel a release mid-publication.
+concurrency:
+  group: release-writer
+  cancel-in-progress: false
 
 jobs:
-  prepare:
-    runs-on: ubuntu-24.04
-    outputs:
-      version: ${{ steps.version.outputs.version }}
-    steps:
-      - uses: actions/checkout@v4
-      - id: version
-        run: |
-          v=$(cat VERSION)
-          [[ "$v" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          echo "version=$v" >> "$GITHUB_OUTPUT"
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-      - run: go test ./... && go vet ./... && sh -n scripts/install.sh
   build:
-    name: Build binaries
-    needs: prepare
+    name: Build and assemble candidate
     runs-on: ubuntu-24.04
-    strategy:
-      matrix:
-        include:
-          - goos: linux
-            goarch: arm64
-            suffix: linux-arm64
-          - goos: linux
-            goarch: arm
-            goarm: 7
-            suffix: linux-arm
-          - goos: linux
-            goarch: amd64
-            suffix: linux-amd64
-          - goos: linux
-            goarch: mips
-            gomips: softfloat
-            suffix: linux-mips
-          - goos: linux
-            goarch: mipsle
-            gomips: softfloat
-            suffix: linux-mipsle
-
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Validate version
+        run: |
+          set -eu
+          v=$(cat VERSION)
+          case "$v" in
+              v[0-9]*.[0-9]*.[0-9]*) ;;
+              *) echo "VERSION is not a release tag" >&2; exit 1 ;;
+          esac
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
         with:
           go-version-file: go.mod
           cache: true
-
-      - name: Bundle local CSS
-        run: |
-          npx --yes --package=tailwindcss@3.4.17 tailwindcss -i web/tailwind.css -o /tmp/miru-tailwind.css --content web/index.html --minify
-          node web/bundle-css.cjs /tmp/miru-tailwind.css
-
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version-file: web/package.json
+          cache: npm
+          cache-dependency-path: web/package-lock.json
       - name: Install UPX
         run: sudo apt-get update && sudo apt-get install -y upx
-
-      - name: Build
-        env:
-          GOOS: ${{ matrix.goos }}
-          GOARCH: ${{ matrix.goarch }}
-          GOARM: ${{ matrix.goarm }}
-          GOMIPS: ${{ matrix.gomips }}
-          CGO_ENABLED: 0
-        run: |
-          mkdir -p bin
-          BIN="miru-${{ matrix.suffix }}"
-          go build \
-            -tags nethttpomithttp2 \
-            -ldflags="-s -w -X main.AppVersion=${{ needs.prepare.outputs.version }}" \
-            -trimpath \
-            -o "bin/${BIN}" \
-            ./cmd/miru
-
-          UPX_BIN="${BIN}-upx"
-          cp "bin/${BIN}" "bin/${UPX_BIN}"
-          upx --best --lzma "bin/${UPX_BIN}" || true
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: miru-${{ matrix.suffix }}
-          path: bin/*
-
-  release:
-    name: Create GitHub Release
-    needs: [prepare, build]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Download all artifacts
-        uses: actions/download-artifact@v4
-        with:
-          path: dist
-          merge-multiple: true
-
-      - name: Publish release and retire old versions
-        env:
-          GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ needs.prepare.outputs.version }}
+      - name: Build and assemble candidate inputs
+        shell: bash
         run: |
           set -euo pipefail
-          cp VERSION scripts/install.sh scripts/miru.init scripts/miru.service dist/
-          (cd dist && sha256sum * > SHA256SUMS.tmp && mv SHA256SUMS.tmp SHA256SUMS)
-          # Only this first consolidated release may replace an existing tag.
-          if [ "$VERSION" = v1.0.0 ]; then
-            git push origin "$GITHUB_SHA:refs/tags/$VERSION" --force
-          else
-            git push origin "$GITHUB_SHA:refs/tags/$VERSION"
-          fi
-          if ! gh release view "$VERSION" >/dev/null 2>&1; then
-            gh release create "$VERSION" --verify-tag --title "Miru $VERSION" --notes "Standalone and Nikki support, persistent installation, Tachyon catalog and offline web UI."
-          fi
-          gh release upload "$VERSION" dist/* --clobber
-          gh release edit "$VERSION" --draft=false --prerelease=false --latest --title "Miru $VERSION" --notes "Standalone and Nikki support, persistent installation, Tachyon catalog and offline web UI. See README for installation."
-          # Verify all uploaded assets before deleting superseded releases/tags.
-          gh release view "$VERSION" --json assets --jq '.assets[].name' > /tmp/release-assets
-          for file in dist/*; do grep -Fx "$(basename "$file")" /tmp/release-assets; done
-          if [ "$VERSION" = v1.0.0 ]; then
-            for old in v1.0.1 v1.0.2 v1.0.3 v1.0.4 v1.1.0 v1.2.0; do
-              if gh release view "$old" >/dev/null 2>&1; then gh release delete "$old" --yes; fi
-              if git ls-remote --exit-code --tags origin "refs/tags/$old" >/dev/null; then git push origin --delete "$old"; fi
-            done
-          fi
+          make build-linux
+          mkdir -p bin
+          mv miru-linux-* bin/
+          python3 scripts/assemble_bundle.py --bin-dir bin --out candidate \
+              --version VERSION --commit "$GITHUB_SHA"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: release-candidate
+          path: candidate
+          if-no-files-found: error
+
+  publish:
+    name: Verify accepted handoff and publish
+    if: github.event_name == 'workflow_dispatch'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: release-candidate
+          path: candidate
+      - name: Verify evidence and hashes, then publish
+        # The maintainer commits release-handoff/<tag>/evidence.json over this
+        # exact candidate manifest, then dispatches this workflow with the tag.
+        # Publication stops on any mismatch.
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          test "$TAG" = "$(cat VERSION)"
+          python3 scripts/publish_release.py \
+              --bundle candidate \
+              --tag "$TAG" \
+              --commit "$COMMIT" \
+              --evidence "release-handoff/$TAG/evidence.json"

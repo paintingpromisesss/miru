@@ -2,9 +2,6 @@ package main
 
 import (
 	"flag"
-	"crypto/subtle"
-	"net"
-	"net/url"
 	"fmt"
 	"log"
 	"net/http"
@@ -18,11 +15,11 @@ import (
 )
 
 var (
-	mode = flag.String("mode","standalone","standalone or nikki")
-	noAuth = flag.Bool("no-auth",false,"Explicitly disable authentication (trusted LAN only)")
-	version = flag.Bool("version",false,"Print version and exit")
-	check = flag.Bool("check-config",false,"Validate startup configuration and exit")
-	bind = flag.String("bind","127.0.0.1","HTTP listen address")
+	mode         = flag.String("mode", "standalone", "standalone or nikki")
+	noAuth       = flag.Bool("no-auth", false, "Explicitly disable authentication, including on a LAN listener")
+	version      = flag.Bool("version", false, "Print version and exit")
+	check        = flag.Bool("check-config", false, "Validate startup configuration and exit")
+	bind         = flag.String("bind", "127.0.0.1", "HTTP listen address")
 	configPath   = flag.String("config", "/etc/mihomo/config.yaml", "Path to mihomo config.yaml")
 	port         = flag.String("port", "8787", "HTTP server listen port")
 	rulesDir     = flag.String("rules-dir", "/etc/mihomo/rules", "Directory for downloaded .mrs files")
@@ -39,56 +36,93 @@ var (
 
 func main() {
 	flag.Parse()
-	if *version {fmt.Println(AppVersion);return}
-	set:=map[string]bool{};flag.Visit(func(f *flag.Flag){set[f.Name]=true})
-	for key,env:=range map[string]string{"mode":"MIRU_MODE","bind":"MIRU_BIND","config":"MIRU_CONFIG","port":"MIRU_PORT","rules-dir":"MIRU_RULES_DIR","mihomo-api":"MIRU_MIHOMO_API","mihomo-secret":"MIRU_MIHOMO_SECRET","github-token":"MIRU_GITHUB_TOKEN","github-proxy":"MIRU_GITHUB_PROXY","no-auth":"MIRU_NO_AUTH"} {
-		if !set[key] {if value:=os.Getenv(env);value!="" {if err:=flag.Set(key,value);err!=nil{log.Fatal(err)};set[key]=true}}
+	if *version {
+		fmt.Println(AppVersion)
+		return
 	}
-	effectivePath:=""
-	if *mode=="nikki" {
-		if !set["config"] {*configPath="/etc/nikki/mixin.yaml"}
-		if !set["rules-dir"] {*rulesDir="/etc/nikki/run/ruleset"}
-		if !set["catalog-repo"] {*catalogRepo="paintingpromisesss/tachyon-mihomo"}
-		if !set["catalog-ref"] && *catalogRepo=="paintingpromisesss/tachyon-mihomo" {*catalogRef="generated"}
-		if !set["github-proxy"] {*githubProxy="none"}
-		effectivePath="/etc/nikki/run/config.yaml"
-	} else if *mode!="standalone" {log.Fatal("mode must be standalone or nikki")}
-	password:=os.Getenv("MIRU_PASSWORD")
-	if *noAuth {password="";log.Print("WARNING: authentication explicitly disabled")} else if *bind!="127.0.0.1" && *bind!="::1" && password=="" { log.Fatal("MIRU_PASSWORD or explicit -no-auth is required for non-loopback bind") }
+	set := map[string]bool{}
+	flag.Visit(func(f *flag.Flag) { set[f.Name] = true })
+	for key, env := range map[string]string{"mode": "MIRU_MODE", "bind": "MIRU_BIND", "config": "MIRU_CONFIG", "port": "MIRU_PORT", "rules-dir": "MIRU_RULES_DIR", "mihomo-api": "MIRU_MIHOMO_API", "mihomo-secret": "MIRU_MIHOMO_SECRET", "github-token": "MIRU_GITHUB_TOKEN", "github-proxy": "MIRU_GITHUB_PROXY", "no-auth": "MIRU_NO_AUTH"} {
+		if !set[key] {
+			if value := os.Getenv(env); value != "" {
+				if err := flag.Set(key, value); err != nil {
+					log.Fatal(err)
+				}
+				set[key] = true
+			}
+		}
+	}
+	effectivePath := ""
+	if *mode == "nikki" {
+		if !set["config"] {
+			*configPath = "/etc/nikki/mixin.yaml"
+		}
+		if !set["rules-dir"] {
+			*rulesDir = "/etc/nikki/run/ruleset"
+		}
+		if !set["catalog-repo"] {
+			*catalogRepo = "paintingpromisesss/tachyon-mihomo"
+		}
+		if !set["catalog-ref"] && *catalogRepo == "paintingpromisesss/tachyon-mihomo" {
+			*catalogRef = "generated"
+		}
+		if !set["github-proxy"] {
+			*githubProxy = "none"
+		}
+		effectivePath = "/etc/nikki/run/config.yaml"
+	} else if *mode != "standalone" {
+		log.Fatal("mode must be standalone or nikki")
+	}
+	access, err := loadAdminAccess(*bind, *port, *noAuth)
+	if err != nil {
+		log.Fatal(err)
+	}
 
 	if _, err := os.Stat(*configPath); err != nil {
 		log.Fatalf("Config file not found at %s: %v", *configPath, err)
 	}
 
+	editor, err := config.NewModeEditor(*configPath, *mode)
+	if err != nil {
+		log.Fatalf("Failed to open or parse config file %s", *configPath)
+	}
+
+	if *check {
+		fmt.Println("Configuration OK")
+		return
+	}
 	if err := os.MkdirAll(*rulesDir, 0755); err != nil {
 		log.Fatalf("Could not ensure rules directory %s: %v", *rulesDir, err)
 	}
-
-	editor, err := config.NewModeEditor(*configPath,*mode)
-	if err != nil {
-		log.Fatalf("Failed to open or parse config file %s: %v", *configPath, err)
+	if access.insecureLAN {
+		log.Print("WARNING: LAN admin HTTP is enabled; credentials and admin traffic are not encrypted")
 	}
-
-	if *check {fmt.Println("Configuration OK");return}
+	if *noAuth {
+		log.Print("WARNING: admin authentication is disabled; anyone who can reach the listener can change settings")
+	}
 	resolvedProxy := ""
 	switch strings.ToLower(*githubProxy) {
 	case "none", "off", "direct":
 		resolvedProxy = ""
 	case "auto", "":
 		resolvedProxy = editor.GetInboundProxy()
-		if effectivePath!="" {if effective,err:=config.NewYAMLEditor(effectivePath);err==nil {resolvedProxy=effective.GetInboundProxy()}}
+		if effectivePath != "" {
+			if effective, err := config.NewYAMLEditor(effectivePath); err == nil {
+				resolvedProxy = effective.GetInboundProxy()
+			}
+		}
 	default:
 		resolvedProxy = *githubProxy
 	}
 
 	if resolvedProxy != "" {
-		log.Printf("[Catalog] Routing GitHub requests through proxy: %s", resolvedProxy)
+		log.Print("[Catalog] Routing GitHub requests through the configured proxy")
 	}
 
 	cat := catalog.NewCatalog(*catalogRepo, *catalogRef, *githubToken, *refreshTTL, resolvedProxy)
-	catalogs:=map[string]*catalog.Catalog{
-		"tachyon":catalog.NewCatalog("paintingpromisesss/tachyon-mihomo","generated","",*refreshTTL,""),
-		"metacubex":catalog.NewCatalog("MetaCubeX/meta-rules-dat","meta",*githubToken,*refreshTTL,resolvedProxy),
+	catalogs := map[string]*catalog.Catalog{
+		"tachyon":   catalog.NewCatalog("paintingpromisesss/tachyon-mihomo", "generated", "", *refreshTTL, ""),
+		"metacubex": catalog.NewCatalog("MetaCubeX/meta-rules-dat", "meta", *githubToken, *refreshTTL, resolvedProxy),
 	}
 
 	srv := server.New(server.Config{
@@ -98,23 +132,18 @@ func main() {
 		MihomoAPI:    *mihomoAPI,
 		MihomoSecret: *mihomoSecret,
 		ConfigPath:   *configPath,
-		Mode:*mode,EffectivePath:effectivePath,Catalogs:catalogs,
+		Mode:         *mode, EffectivePath: effectivePath, Catalogs: catalogs,
 	})
 
 	mux := http.NewServeMux()
 	srv.RegisterRoutes(mux)
 
-	addr := net.JoinHostPort(*bind,*port)
+	addr := access.listenAddr
 	fmt.Printf("Miru %s listening on http://%s (config: %s)\n", AppVersion, addr, *configPath)
 
 	httpServer := &http.Server{
 		Addr:              addr,
-		Handler: http.HandlerFunc(func(w http.ResponseWriter,r *http.Request){
-			if r.URL.Path=="/healthz" && r.Method=="GET" {w.Header().Set("Cache-Control","no-store");w.Write([]byte("miru "+AppVersion+"\n"));return}
-			if password!="" {u,p,ok:=r.BasicAuth();if !ok||u!="miru"||subtle.ConstantTimeCompare([]byte(p),[]byte(password))!=1 {w.Header().Set("WWW-Authenticate",`Basic realm="Miru"`);http.Error(w,"Unauthorized",401);return}}
-			if r.Method!="GET" && r.Method!="HEAD" {if origin:=r.Header.Get("Origin");origin!="" {o,err:=url.Parse(origin);if err!=nil||o.Host!=r.Host {http.Error(w,"Cross-origin request denied",403);return}};if r.Header.Get("Sec-Fetch-Site")=="cross-site" {http.Error(w,"Cross-site request denied",403);return}}
-			w.Header().Set("Cache-Control","no-store");mux.ServeHTTP(w,r)
-		}),
+		Handler:           access.wrap(mux, AppVersion),
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}

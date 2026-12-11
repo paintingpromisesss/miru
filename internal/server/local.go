@@ -2,7 +2,6 @@ package server
 
 import (
 	"net/http"
-	"path/filepath"
 	"io/fs"
 	"sort"
 	"strings"
@@ -20,21 +19,24 @@ func (s *Server) handleLocal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	providers := s.editor.GetRuleProviders()
+	providers := projectRuleProviders(s.editor.GetRuleProviders())
 	rules := s.editor.GetRules()
 	groups := s.editor.GetProxyGroups()
 	targets := s.routingTargets()
 	activeSetNames := s.editor.GetRuleSetNames()
 
 	var diskFiles []RulesDirEntry
-	_ = filepath.WalkDir(s.rulesDir,func(p string,d fs.DirEntry,err error)error{
+	root, _ := s.openRuleCache()
+	if root != nil {
+		_ = fs.WalkDir(root.FS(), ".",func(p string,d fs.DirEntry,err error)error{
 		if err!=nil||d.IsDir(){return nil}
 		name:=strings.ToLower(d.Name())
 		if !(strings.HasSuffix(name,".mrs")||strings.HasSuffix(name,".txt")||strings.HasSuffix(name,".yaml")){return nil}
-		info,err:=d.Info();if err!=nil||!info.Mode().IsRegular(){return nil}
-		rel,err:=filepath.Rel(s.rulesDir,p);if err!=nil{return nil}
-		diskFiles=append(diskFiles,RulesDirEntry{Name:rel,Size:info.Size(),ModTime:info.ModTime().Format("2006-01-02 15:04:05")});return nil
+		info,err:=root.Lstat(p);if err!=nil||!info.Mode().IsRegular(){return nil}
+		diskFiles=append(diskFiles,RulesDirEntry{Name:p,Size:info.Size(),ModTime:info.ModTime().Format("2006-01-02 15:04:05")});return nil
 	})
+	_ = root.Close()
+	}
 	sort.Slice(diskFiles,func(i,j int)bool{return diskFiles[i].Name<diskFiles[j].Name})
 
 	quicBlocked := make([]string, 0)
@@ -65,7 +67,7 @@ func (s *Server) handleLocal(w http.ResponseWriter, r *http.Request) {
 		"routing_targets": targets,
 		"mode": s.mode,
 		"proxy_group_entries": s.editor.GetProxyGroupEntries(),
-		"proxy_providers":     s.editor.GetProxyProviders(),
+		"proxy_providers":     projectProxyProviders(s.editor.GetProxyProviders()),
 		"discovered_proxies":  targets,
 		"applied_rule_sets":   activeSetNames,
 		"quic_blocked":        quicBlocked,

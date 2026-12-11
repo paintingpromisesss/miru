@@ -16,6 +16,45 @@ type HealthCheckConfig struct {
 	ExpectedStatus string `json:"expected_status,omitempty" yaml:"expected-status,omitempty"`
 }
 
+// UnmarshalYAML accepts a legacy numeric expected-status scalar while keeping
+// the in-memory and JSON value a string.
+func (h *HealthCheckConfig) UnmarshalYAML(node *yaml.Node) error {
+	if node.Kind != yaml.MappingNode {
+		return nil
+	}
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		key := node.Content[i].Value
+		value := node.Content[i+1]
+		switch key {
+		case "enable":
+			if err := value.Decode(&h.Enable); err != nil {
+				return err
+			}
+		case "url":
+			if err := value.Decode(&h.URL); err != nil {
+				return err
+			}
+		case "interval":
+			if err := value.Decode(&h.Interval); err != nil {
+				return err
+			}
+		case "timeout":
+			if err := value.Decode(&h.Timeout); err != nil {
+				return err
+			}
+		case "lazy":
+			var lazy bool
+			if err := value.Decode(&lazy); err != nil {
+				return err
+			}
+			h.Lazy = &lazy
+		case "expected-status", "expected_status":
+			h.ExpectedStatus = value.Value
+		}
+	}
+	return nil
+}
+
 type ProxyProviderEntry struct {
 	Name          string             `json:"name" yaml:"-"`
 	Type          string             `json:"type" yaml:"type"` // http or file
@@ -53,14 +92,9 @@ func (e *YAMLEditor) GetProxyProviders() []ProxyProviderEntry {
 	return entries
 }
 
-func (e *YAMLEditor) AddProxyProvider(entry ProxyProviderEntry) error {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-
+// NormalizeProxyProvider applies the defaults used by create and add flows.
+func NormalizeProxyProvider(entry ProxyProviderEntry) ProxyProviderEntry {
 	entry.Name = strings.TrimSpace(entry.Name)
-	if entry.Name == "" {
-		return fmt.Errorf("proxy provider name cannot be empty")
-	}
 	if entry.Type == "" {
 		entry.Type = "http"
 	}
@@ -69,6 +103,17 @@ func (e *YAMLEditor) AddProxyProvider(entry ProxyProviderEntry) error {
 	}
 	if entry.Type == "http" && entry.Interval <= 0 {
 		entry.Interval = 86400
+	}
+	return entry
+}
+
+func (e *YAMLEditor) AddProxyProvider(entry ProxyProviderEntry) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	entry = NormalizeProxyProvider(entry)
+	if err := ValidateProxyProvider(entry); err != nil {
+		return err
 	}
 
 	section := e.ensureSection("proxy-providers", yaml.MappingNode, "!!map")
@@ -97,42 +142,34 @@ func (e *YAMLEditor) AddProxyProvider(entry ProxyProviderEntry) error {
 	return nil
 }
 
+// UpdateProxyProvider is the compatibility wrapper for callers that hold a
+// complete entry. HTTP handlers use PatchProxyProvider for partial updates.
 func (e *YAMLEditor) UpdateProxyProvider(name string, entry ProxyProviderEntry) error {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-
-	section := e.readSection("proxy-providers")
-	if section == nil || section.Kind != yaml.MappingNode {
-		return fmt.Errorf("proxy-providers section not found")
+	patch := ProxyProviderPatch{
+		Name:          StringPatch{Present: true, Value: entry.Name},
+		Type:          StringPatch{Present: true, Value: entry.Type},
+		URL:           StringPatch{Present: true, Value: entry.URL},
+		Path:          StringPatch{Present: true, Value: entry.Path},
+		Interval:      IntPatch{Present: true, Value: entry.Interval},
+		Filter:        StringPatch{Present: true, Value: entry.Filter},
+		ExcludeFilter: StringPatch{Present: true, Value: entry.ExcludeFilter},
+		ExcludeType:   StringPatch{Present: true, Value: entry.ExcludeType},
+		Proxy:         StringPatch{Present: true, Value: entry.Proxy},
 	}
-
-	idx := -1
-	for i := 0; i+1 < len(section.Content); i += 2 {
-		if strings.EqualFold(section.Content[i].Value, name) {
-			idx = i
-			break
+	if entry.HealthCheck != nil {
+		patch.HealthCheck = HealthCheckPatch{
+			Present:        true,
+			Enable:         BoolPatch{Present: true, Value: entry.HealthCheck.Enable},
+			URL:            StringPatch{Present: true, Value: entry.HealthCheck.URL},
+			Interval:       IntPatch{Present: true, Value: entry.HealthCheck.Interval},
+			Timeout:        IntPatch{Present: true, Value: entry.HealthCheck.Timeout},
+			ExpectedStatus: StringPatch{Present: true, Value: entry.HealthCheck.ExpectedStatus},
+		}
+		if entry.HealthCheck.Lazy != nil {
+			patch.HealthCheck.Lazy = BoolPatch{Present: true, Value: *entry.HealthCheck.Lazy}
 		}
 	}
-
-	if idx < 0 {
-		return fmt.Errorf("proxy-provider %q not found", name)
-	}
-
-	raw, err := yaml.Marshal(entry)
-	if err != nil {
-		return fmt.Errorf("marshal updated proxy provider: %w", err)
-	}
-	var docNode yaml.Node
-	if err := yaml.Unmarshal(raw, &docNode); err != nil || len(docNode.Content) == 0 {
-		return fmt.Errorf("unmarshal updated proxy provider node: %w", err)
-	}
-
-	// Update key if name changed
-	if entry.Name != "" && !strings.EqualFold(entry.Name, name) {
-		section.Content[idx].Value = entry.Name
-	}
-	section.Content[idx+1] = docNode.Content[0]
-	return nil
+	return e.PatchProxyProvider(name, patch)
 }
 
 func (e *YAMLEditor) DeleteProxyProvider(name string) error {

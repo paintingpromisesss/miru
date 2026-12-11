@@ -13,21 +13,25 @@ jobs:
   test:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
         with:
           go-version-file: go.mod
-      - name: Bundle local CSS
-        run: |
-          npx --yes --package=tailwindcss@3.4.17 tailwindcss -i web/tailwind.css -o /tmp/miru-tailwind.css --content web/index.html --minify
-          node web/bundle-css.cjs /tmp/miru-tailwind.css
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version-file: web/package.json
+          cache: npm
+          cache-dependency-path: web/package-lock.json
       - run: node web/check-ui.cjs
       - run: sh -n scripts/install.sh && sh -n scripts/miru.init
       - run: go test -count=1 -cover ./...
       - run: go vet ./...
-      - run: GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /tmp/miru-arm64 ./cmd/miru
-      - uses: actions/upload-artifact@v4
+      - name: Build Linux binaries
+        run: |
+          make build-linux
+          test "$(./miru-linux-amd64 -version)" = "$(cat VERSION)"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: miru-linux-arm64-test
-          path: /tmp/miru-arm64
+          path: miru-linux-arm64
           if-no-files-found: error

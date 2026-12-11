@@ -1,6 +1,7 @@
 package catalog
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"net/http"
@@ -10,14 +11,14 @@ import (
 )
 
 type GitHubFile struct {
-	Name     string `json:"name"`
-	Path     string `json:"path"`
-	Category string `json:"category"`
-	Behavior string `json:"behavior"`
-	Format string `json:"format,omitempty"`
-	RuleCount int `json:"rule_count,omitempty"`
-	Size     int    `json:"size"`
-	URL      string `json:"url"`
+	Name      string `json:"name"`
+	Path      string `json:"path"`
+	Category  string `json:"category"`
+	Behavior  string `json:"behavior"`
+	Format    string `json:"format,omitempty"`
+	RuleCount int    `json:"rule_count,omitempty"`
+	Size      int    `json:"size"`
+	URL       string `json:"url"`
 }
 
 type Catalog struct {
@@ -28,9 +29,9 @@ type Catalog struct {
 	client     *http.Client
 	files      []GitHubFile
 	loadedAt   time.Time
+	generation uint64
 	mu         sync.RWMutex
-	lastErr    error
-	lastStatus string
+	failed     bool
 }
 
 func NewCatalog(repo, ref, token string, ttl time.Duration, proxyURL string) *Catalog {
@@ -68,61 +69,41 @@ func (c *Catalog) BaseURL() string {
 	return fmt.Sprintf("https://raw.githubusercontent.com/%s/%s/", c.repo, c.ref)
 }
 
-func (c *Catalog) Refresh() error {
-	files, err := c.fetchTree()
+func (c *Catalog) Refresh(ctx context.Context) error {
+	files, err := c.fetchTree(ctx)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	c.failed = err != nil
 	if err != nil {
-		c.lastErr = err
-		if len(c.files) > 0 {
-			c.lastStatus = fmt.Sprintf("Cached %d rules (refresh failed: %v)", len(c.files), err)
-			return nil
-		}
 		return err
 	}
 
 	c.files = files
 	c.loadedAt = time.Now()
-	c.lastErr = nil
-	c.lastStatus = fmt.Sprintf("Loaded %d rules at %s", len(files), c.loadedAt.Format("15:04:05"))
+	c.generation++
 	return nil
 }
 
-func (c *Catalog) List() ([]GitHubFile, error) {
-	c.mu.RLock()
-	isFresh := !c.loadedAt.IsZero() && time.Since(c.loadedAt) < c.ttl && len(c.files) > 0
-	if isFresh {
-		res := make([]GitHubFile, len(c.files))
-		copy(res, c.files)
-		c.mu.RUnlock()
-		return res, nil
-	}
-	c.mu.RUnlock()
-
-	if err := c.Refresh(); err != nil {
-		c.mu.RLock()
-		if len(c.files) > 0 {
-			res := make([]GitHubFile, len(c.files))
-			copy(res, c.files)
-			c.mu.RUnlock()
-			return res, nil
-		}
-		c.mu.RUnlock()
-		return nil, err
-	}
-
-	c.mu.RLock()
-	res := make([]GitHubFile, len(c.files))
-	copy(res, c.files)
-	c.mu.RUnlock()
-	return res, nil
+type Snapshot struct {
+	Files      []GitHubFile
+	LoadedAt   time.Time
+	Generation uint64
+	Stale      bool
+	Failed     bool
 }
 
-func (c *Catalog) Status() (count int, loadedAt time.Time, lastErr error) {
+func (c *Catalog) Snapshot() Snapshot {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return len(c.files), c.loadedAt, c.lastErr
+	return Snapshot{
+		Files: append([]GitHubFile(nil), c.files...), LoadedAt: c.loadedAt,
+		Generation: c.generation,
+		Stale:      !c.loadedAt.IsZero() && time.Since(c.loadedAt) >= c.ttl, Failed: c.failed,
+	}
 }
 
 // SetFilesForTest allows unit tests to inject mock catalog items without hitting network.
@@ -131,5 +112,10 @@ func (c *Catalog) SetFilesForTest(files []GitHubFile) {
 	defer c.mu.Unlock()
 	c.files = files
 	c.loadedAt = time.Now()
+	c.generation++
 }
 
+// SetTransportForTest sets the upstream fixture before the catalog is used.
+func (c *Catalog) SetTransportForTest(transport http.RoundTripper) {
+	c.client.Transport = transport
+}

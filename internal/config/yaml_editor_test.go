@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -212,6 +213,57 @@ func TestYAMLEditor(t *testing.T) {
 	}
 }
 
+func TestProxyGroupPatchPreservesNodesAndOrder(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	const original = `proxy-groups:
+  - name: Fallback
+    type: fallback
+    proxies:
+      - VPN # preferred
+      - DIRECT # backup
+    use: [inherited, offline] # subscriptions
+    lazy: true # keep comment
+    empty-fallback: REJECT
+  - name: Legacy
+    type: relay
+    proxies: [VPN, DIRECT]
+    tolerance: 0
+`
+	if err := os.WriteFile(path, []byte(original), 0600); err != nil {
+		t.Fatal(err)
+	}
+	e, err := NewYAMLEditor(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	patch := func(name string, p ProxyGroupPatch, wantChange bool) {
+		t.Helper()
+		if changed, err := e.UpdateProxyGroup(name, p); err != nil || changed != wantChange {
+			t.Fatalf("update %s: changed=%v, err=%v", name, changed, err)
+		}
+	}
+	patch("Fallback", ProxyGroupPatch{Proxies: &[]string{"VPN", "DIRECT"}}, false)
+	patch("Fallback", ProxyGroupPatch{Use: &[]string{"offline", "inherited"}, Lazy: new(false)}, true)
+	groups := e.GetProxyGroupEntries()
+	if !slices.Equal(groups[0].Proxies, []string{"VPN", "DIRECT"}) || !slices.Equal(groups[0].Use, []string{"offline", "inherited"}) || groups[0].Tolerance != nil {
+		t.Fatalf("unexpected fallback: %+v", groups[0])
+	}
+	patch("Fallback", ProxyGroupPatch{Proxies: &[]string{"DIRECT", "VPN"}}, true)
+	patch("Legacy", ProxyGroupPatch{Type: new("relay"), Filter: new("VPN")}, true)
+	if err := e.Save(); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"VPN # preferred", "DIRECT # backup", "[offline, inherited] # subscriptions", "lazy: false # keep comment", "empty-fallback: REJECT", "type: relay", "tolerance: 0"} {
+		if !strings.Contains(string(data), want) {
+			t.Errorf("missing %q in:\n%s", want, data)
+		}
+	}
+}
+
 func TestProxyGroupsAndProvidersAndRawRules(t *testing.T) {
 	tmpDir := t.TempDir()
 	cfgPath := filepath.Join(tmpDir, "config.yaml")
@@ -231,13 +283,12 @@ func TestProxyGroupsAndProvidersAndRawRules(t *testing.T) {
 		t.Fatalf("Expected 2 proxy groups, got %d", len(groups))
 	}
 
-	err = editor.AddProxyGroup(ProxyGroupEntry{
-		Name:      "AUTO-FALLBACK",
-		Type:      "fallback",
-		Proxies:   []string{"DIRECT", "REJECT"},
-		URL:       "https://cp.cloudflare.com/generate_204",
-		Interval:  300,
-		Tolerance: 50,
+	err = editor.AddProxyGroup(ProxyGroupPatch{
+		Name:     new("AUTO-FALLBACK"),
+		Type:     new("fallback"),
+		Proxies:  &[]string{"DIRECT", "REJECT"},
+		URL:      new("https://cp.cloudflare.com/generate_204"),
+		Interval: new(300),
 	})
 	if err != nil {
 		t.Fatalf("AddProxyGroup failed: %v", err)
@@ -248,12 +299,10 @@ func TestProxyGroupsAndProvidersAndRawRules(t *testing.T) {
 		t.Fatalf("Expected 3 proxy groups after add, got %d", len(groupsAfterAdd))
 	}
 
-	err = editor.UpdateProxyGroup("AUTO-FALLBACK", ProxyGroupEntry{
-		Name:     "AUTO-FALLBACK",
-		Type:     "url-test",
-		Proxies:  []string{"DIRECT"},
-		URL:      "https://cp.cloudflare.com/generate_204",
-		Interval: 600,
+	_, err = editor.UpdateProxyGroup("AUTO-FALLBACK", ProxyGroupPatch{
+		Type:     new("url-test"),
+		Proxies:  &[]string{"DIRECT"},
+		Interval: new(600),
 	})
 	if err != nil {
 		t.Fatalf("UpdateProxyGroup failed: %v", err)
@@ -343,7 +392,7 @@ func TestProxyGroupsAndProvidersAndRawRules(t *testing.T) {
 		t.Fatalf("Expected rule at index 0, got %v", rulesAfterAdd)
 	}
 
-	err = editor.UpdateRuleAt(0, "DOMAIN,test2.example.com,REJECT")
+	_, err = editor.UpdateRuleAt(0, "DOMAIN,test2.example.com,REJECT")
 	if err != nil {
 		t.Fatalf("UpdateRuleAt failed: %v", err)
 	}
@@ -372,4 +421,3 @@ func TestProxyGroupsAndProvidersAndRawRules(t *testing.T) {
 		t.Fatalf("Save failed: %v", err)
 	}
 }
-

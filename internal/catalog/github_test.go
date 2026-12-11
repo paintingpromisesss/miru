@@ -11,7 +11,7 @@ func TestCatalogLiveFetch(t *testing.T) {
 	}
 
 	cat := NewCatalog("MetaCubeX/meta-rules-dat", "meta", "", 1*time.Hour, "")
-	files, err := cat.fetchTree()
+	files, err := cat.fetchTree(t.Context())
 	if err != nil {
 		t.Logf("fetchTree error: %v", err)
 		return

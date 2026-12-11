@@ -15,17 +15,12 @@ import (
 func (s *Server) handleProxyGroups(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodPost:
-		var entry config.ProxyGroupEntry
-		if err := json.NewDecoder(r.Body).Decode(&entry); err != nil {
+		var patch config.ProxyGroupPatch
+		if err := json.NewDecoder(r.Body).Decode(&patch); err != nil {
 			writeError(w, http.StatusBadRequest, "Invalid JSON body: "+err.Error())
 			return
 		}
-		entry.Name = strings.TrimSpace(entry.Name)
-		if entry.Name == "" {
-			writeError(w, http.StatusBadRequest, "Proxy group name cannot be empty")
-			return
-		}
-		if err := s.editor.AddProxyGroup(entry); err != nil {
+		if err := s.editor.AddProxyGroup(patch); err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -33,36 +28,43 @@ func (s *Server) handleProxyGroups(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "Failed to save config: "+err.Error())
 			return
 		}
-		s.asyncReloadMihomo("add proxy-group " + entry.Name)
-		writeJSON(w, http.StatusOK, SuccessResponse{Status: "ok", Message: fmt.Sprintf("Proxy group %q added", entry.Name)})
+		name := strings.TrimSpace(*patch.Name)
+		s.asyncReloadMihomo("add proxy-group " + name)
+		writeJSON(w, http.StatusOK, SuccessResponse{Status: "ok", Message: fmt.Sprintf("Proxy group %q added", name)})
 
 	case http.MethodPut:
 		var req struct {
 			OldName string `json:"old_name"`
-			config.ProxyGroupEntry
+			config.ProxyGroupPatch
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeError(w, http.StatusBadRequest, "Invalid JSON body: "+err.Error())
 			return
 		}
 		targetName := strings.TrimSpace(req.OldName)
-		if targetName == "" {
-			targetName = strings.TrimSpace(req.Name)
+		if targetName == "" && req.Name != nil {
+			targetName = strings.TrimSpace(*req.Name)
 		}
 		if targetName == "" {
 			writeError(w, http.StatusBadRequest, "Target proxy group name is required")
 			return
 		}
-		if err := s.editor.UpdateProxyGroup(targetName, req.ProxyGroupEntry); err != nil {
+		changed, err := s.editor.UpdateProxyGroup(targetName, req.ProxyGroupPatch)
+		if err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		if err := s.editor.Save(); err != nil {
-			writeError(w, http.StatusInternalServerError, "Failed to save config: "+err.Error())
-			return
+		if changed {
+			if err := s.editor.Save(); err != nil {
+				writeError(w, http.StatusInternalServerError, "Failed to save config: "+err.Error())
+				return
+			}
+			s.asyncReloadMihomo("update proxy-group " + targetName)
 		}
-		s.asyncReloadMihomo("update proxy-group " + req.Name)
-		writeJSON(w, http.StatusOK, SuccessResponse{Status: "ok", Message: fmt.Sprintf("Proxy group %q updated", req.Name)})
+		if req.Name != nil {
+			targetName = strings.TrimSpace(*req.Name)
+		}
+		writeJSON(w, http.StatusOK, SuccessResponse{Status: "ok", Message: fmt.Sprintf("Proxy group %q updated", targetName)})
 
 	case http.MethodDelete:
 		name := strings.TrimSpace(r.URL.Query().Get("name"))
@@ -91,14 +93,23 @@ func (s *Server) handleProxyGroups(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleProxyProviders(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodPost:
-		var entry config.ProxyProviderEntry
-		if err := json.NewDecoder(r.Body).Decode(&entry); err != nil {
+		raw, err := decodeJSONObject(r)
+		if err != nil {
 			writeError(w, http.StatusBadRequest, "Invalid JSON body: "+err.Error())
 			return
 		}
-		entry.Name = strings.TrimSpace(entry.Name)
-		if entry.Name == "" {
-			writeError(w, http.StatusBadRequest, "Proxy provider name cannot be empty")
+		patch, err := config.DecodeProxyProviderPatch(raw)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		entry := config.NormalizeProxyProvider(config.ProxyProviderFromPatch(patch))
+		if err := config.ValidateProxyProvider(entry); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if err := s.validateProxyProviderPath(entry.Path); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		if err := s.editor.AddProxyProvider(entry); err != nil {
@@ -113,23 +124,44 @@ func (s *Server) handleProxyProviders(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, SuccessResponse{Status: "ok", Message: fmt.Sprintf("Proxy provider %q added", entry.Name)})
 
 	case http.MethodPut:
-		var req struct {
-			OldName string `json:"old_name"`
-			config.ProxyProviderEntry
-		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		raw, err := decodeJSONObject(r)
+		if err != nil {
 			writeError(w, http.StatusBadRequest, "Invalid JSON body: "+err.Error())
 			return
 		}
-		targetName := strings.TrimSpace(req.OldName)
-		if targetName == "" {
-			targetName = strings.TrimSpace(req.Name)
+		patch, err := config.DecodeProxyProviderPatch(raw)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		targetName, err := rawStringField(raw, "old_name")
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if targetName == "" && patch.Name.Present && !patch.Name.Null {
+			targetName = strings.TrimSpace(patch.Name.Value)
 		}
 		if targetName == "" {
 			writeError(w, http.StatusBadRequest, "Target proxy provider name is required")
 			return
 		}
-		if err := s.editor.UpdateProxyProvider(targetName, req.ProxyProviderEntry); err != nil {
+		for _, current := range s.editor.GetProxyProviders() {
+			if !strings.EqualFold(current.Name, targetName) {
+				continue
+			}
+			effective := config.OverlayProxyProvider(current, patch)
+			if err := config.ValidateProxyProvider(effective); err != nil {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			if err := s.validateProxyProviderPath(effective.Path); err != nil {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			break
+		}
+		if err := s.editor.PatchProxyProvider(targetName, patch); err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -137,8 +169,12 @@ func (s *Server) handleProxyProviders(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "Failed to save config: "+err.Error())
 			return
 		}
-		s.asyncReloadMihomo("update proxy-provider " + req.Name)
-		writeJSON(w, http.StatusOK, SuccessResponse{Status: "ok", Message: fmt.Sprintf("Proxy provider %q updated", req.Name)})
+		displayName := targetName
+		if patch.Name.Present && !patch.Name.Null && strings.TrimSpace(patch.Name.Value) != "" {
+			displayName = strings.TrimSpace(patch.Name.Value)
+		}
+		s.asyncReloadMihomo("update proxy-provider " + displayName)
+		writeJSON(w, http.StatusOK, SuccessResponse{Status: "ok", Message: fmt.Sprintf("Proxy provider %q updated", displayName)})
 
 	case http.MethodDelete:
 		name := strings.TrimSpace(r.URL.Query().Get("name"))
@@ -169,19 +205,23 @@ func (s *Server) handleRawRules(w http.ResponseWriter, r *http.Request) {
 	case http.MethodPost:
 		var req struct {
 			Rule  string `json:"rule"`
-			Index int    `json:"index"`
+			Index *int   `json:"index,omitempty"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeError(w, http.StatusBadRequest, "Invalid JSON body: "+err.Error())
 			return
 		}
-		req.Rule = strings.TrimSpace(req.Rule)
-		if req.Rule == "" {
-			writeError(w, http.StatusBadRequest, "Rule string cannot be empty")
+		if config.IsManagedQuicRule(req.Rule) {
+			writeError(w, http.StatusBadRequest, "Automatic QUIC rules are managed; use the QUIC control instead")
 			return
 		}
-		if err := s.editor.AddRuleRaw(req.Rule, req.Index); err != nil {
+		settings, global := s.editor.AutomaticQuicSettings()
+		if err := s.editor.AddRuleRaw(req.Rule, optionalIndex(req.Index)); err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if err := s.editor.ReconcileQuic(settings, global); err != nil {
+			writeError(w, http.StatusInternalServerError, "Failed to reconcile QUIC rules: "+err.Error())
 			return
 		}
 		if err := s.editor.Save(); err != nil {
@@ -200,13 +240,27 @@ func (s *Server) handleRawRules(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "Invalid JSON body: "+err.Error())
 			return
 		}
-		req.Rule = strings.TrimSpace(req.Rule)
-		if req.Rule == "" {
-			writeError(w, http.StatusBadRequest, "Rule string cannot be empty")
+		rules := s.editor.GetRules()
+		if req.Index >= 0 && req.Index < len(rules) && config.IsManagedQuicRule(rules[req.Index]) && rules[req.Index] != req.Rule {
+			writeError(w, http.StatusBadRequest, "Automatic QUIC rules are managed; use the QUIC control instead")
 			return
 		}
-		if err := s.editor.UpdateRuleAt(req.Index, req.Rule); err != nil {
+		if config.IsManagedQuicRule(req.Rule) && (req.Index < 0 || req.Index >= len(rules) || rules[req.Index] != req.Rule) {
+			writeError(w, http.StatusBadRequest, "Automatic QUIC rules are managed; use the QUIC control instead")
+			return
+		}
+		settings, global := s.editor.AutomaticQuicSettings()
+		changed, err := s.editor.UpdateRuleAt(req.Index, req.Rule)
+		if err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if !changed {
+			writeJSON(w, http.StatusOK, SuccessResponse{Status: "ok", Message: "Rule unchanged"})
+			return
+		}
+		if err := s.editor.ReconcileQuic(settings, global); err != nil {
+			writeError(w, http.StatusInternalServerError, "Failed to reconcile QUIC rules: "+err.Error())
 			return
 		}
 		if err := s.editor.Save(); err != nil {
@@ -227,8 +281,18 @@ func (s *Server) handleRawRules(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "Invalid index: "+idxStr)
 			return
 		}
+		rules := s.editor.GetRules()
+		if idx >= 0 && idx < len(rules) && config.IsManagedQuicRule(rules[idx]) {
+			writeError(w, http.StatusBadRequest, "Automatic QUIC rules are managed; use the QUIC control instead")
+			return
+		}
+		settings, global := s.editor.AutomaticQuicSettings()
 		if err := s.editor.DeleteRuleAt(idx); err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if err := s.editor.ReconcileQuic(settings, global); err != nil {
+			writeError(w, http.StatusInternalServerError, "Failed to reconcile QUIC rules: "+err.Error())
 			return
 		}
 		if err := s.editor.Save(); err != nil {
@@ -258,8 +322,18 @@ func (s *Server) handleMoveRawRule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	rules := s.editor.GetRules()
+	if req.From >= 0 && req.From < len(rules) && config.IsManagedQuicRule(rules[req.From]) {
+		writeError(w, http.StatusBadRequest, "Automatic QUIC rules are managed; use the QUIC control instead")
+		return
+	}
+	settings, global := s.editor.AutomaticQuicSettings()
 	if err := s.editor.MoveRule(req.From, req.To); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := s.editor.ReconcileQuic(settings, global); err != nil {
+		writeError(w, http.StatusInternalServerError, "Failed to reconcile QUIC rules: "+err.Error())
 		return
 	}
 	if err := s.editor.Save(); err != nil {

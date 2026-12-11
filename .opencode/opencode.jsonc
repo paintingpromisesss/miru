@@ -1,0 +1,23 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "providers": {
+    "openrouter": {
+      "models": {
+        "deepseek/deepseek-v4.1-flash-1017-zdr": {
+          "name": "DeepSeek V4.1 Flash 1017 (ZDR)",
+          "modelID": "deepseek/deepseek-v4.1-flash-1017",
+          "body": {
+            "provider": {
+              "zdr": true,
+              "data_collection": "deny",
+              "order": ["sail-research/fp4", "tenstorrent/fp8", "cloudflare"],
+              "only": ["sail-research/fp4", "tenstorrent/fp8", "cloudflare"],
+              "allow_fallbacks": true,
+              "require_parameters": true
+            }
+          }
+        }
+      }
+    }
+  }
+}

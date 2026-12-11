@@ -12,13 +12,14 @@ import (
 )
 
 type YAMLEditor struct {
-	mu   sync.RWMutex
-	path string
-	node *yaml.Node
-	mode string
+	mu       sync.RWMutex
+	path     string
+	node     *yaml.Node
+	mode     string
+	saveSink func([]byte) error
 }
 
-func NewYAMLEditor(path string) (*YAMLEditor, error) { return NewModeEditor(path,"standalone") }
+func NewYAMLEditor(path string) (*YAMLEditor, error) { return NewModeEditor(path, "standalone") }
 
 func NewModeEditor(path, mode string) (*YAMLEditor, error) {
 	data, err := os.ReadFile(path)
@@ -54,6 +55,15 @@ func (e *YAMLEditor) Path() string {
 	return e.path
 }
 
+// SetSaveSink defers the encoded document instead of replacing the file. The
+// sink runs while the editor is locked, so it must not call back into the
+// editor. Pass nil to resume normal saves.
+func (e *YAMLEditor) SetSaveSink(sink func([]byte) error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.saveSink = sink
+}
+
 func (e *YAMLEditor) Save() error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -65,6 +75,10 @@ func (e *YAMLEditor) Save() error {
 		return fmt.Errorf("encode config: %w", err)
 	}
 	_ = enc.Close()
+
+	if e.saveSink != nil {
+		return e.saveSink(buf.Bytes())
+	}
 
 	dir := filepath.Dir(e.path)
 	tmpFile, err := os.CreateTemp(dir, "mihomo-cfg-*.tmp")
@@ -109,7 +123,10 @@ func (e *YAMLEditor) getDocRoot() *yaml.Node {
 }
 
 func (e *YAMLEditor) sectionKey(key string) string {
-	if e.mode == "nikki" && (key == "rules" || key == "proxy-groups" || key == "proxies") { return "nikki-"+key }; return key
+	if e.mode == "nikki" && (key == "rules" || key == "proxy-groups" || key == "proxies") {
+		return "nikki-" + key
+	}
+	return key
 }
 
 func (e *YAMLEditor) readSection(key string) *yaml.Node {

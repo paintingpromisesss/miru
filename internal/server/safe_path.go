@@ -1,62 +1,245 @@
 package server
 
 import (
-	"fmt"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
+
+	"miru/internal/config"
 )
 
 const maxPreviewBytes = 8 << 20
+
+var errRuleCachePath = errors.New("invalid rule cache path")
+var errProxyProviderPath = errors.New("invalid proxy-provider path")
 
 func validRuleName(name string) bool {
 	return name != "" && name != "." && name != ".." && !strings.ContainsAny(name, "/\\,\x00\r\n")
 }
 
-// Resolve only inside the configured rules directory. Existing files must
-// resolve inside it even when a symlink is present.
-func (s *Server) safeRulePath(path string) (string,error) {
-	if path == "" { return "", fmt.Errorf("empty rule path") }
+func (s *Server) ruleHome() string {
+	if s.mode == "nikki" {
+		if s.effectivePath != "" {
+			return filepath.Dir(s.effectivePath)
+		}
+		return "/etc/nikki/run"
+	}
+	if s.configPath != "" {
+		return filepath.Dir(s.configPath)
+	}
+	return "/etc/mihomo"
+}
+
+func (s *Server) ruleCacheKey(path string) (string, error) {
+	if path == "" || s.rulesDir == "" || strings.ContainsAny(path, "\\\x00\r\n") {
+		return "", errRuleCachePath
+	}
+	for part := range strings.SplitSeq(path, string(filepath.Separator)) {
+		if part == ".." {
+			return "", errRuleCachePath
+		}
+	}
 	root, err := filepath.Abs(s.rulesDir)
-	if err != nil { return "",err }
-	root, err = filepath.EvalSymlinks(root)
-	if err != nil { return "",err }
+	if err != nil {
+		return "", errRuleCachePath
+	}
 	if !filepath.IsAbs(path) {
-		path = filepath.Clean(path)
-		if path == ".." || strings.HasPrefix(path,".."+string(filepath.Separator)) { return "",fmt.Errorf("rule path escapes rules directory") }
-		// Existing configs use rules/<name> relative to Mihomo home.
-		prefix := filepath.Base(root)+string(filepath.Separator)
-		if strings.HasPrefix(path,prefix) { path = strings.TrimPrefix(path,prefix) }
-		path = filepath.Join(root,path)
+		path, err = filepath.Abs(filepath.Join(s.ruleHome(), path))
+		if err != nil {
+			return "", errRuleCachePath
+		}
 	}
-	path = filepath.Clean(path)
-	inside := func(p string) bool { rel,e:=filepath.Rel(root,p); return e==nil && rel!="." && rel!=".." && !strings.HasPrefix(rel,".."+string(filepath.Separator)) }
-	if !inside(path) { return "",fmt.Errorf("rule path escapes rules directory") }
-	resolved,err:=filepath.EvalSymlinks(path)
-	if err==nil {
-		if !inside(resolved) { return "",fmt.Errorf("rule symlink escapes rules directory") }
-	} else if !os.IsNotExist(err) { return "",err } else {
-		// Require an existing, safe parent; do not follow dangling symlinks.
-		if _,e:=os.Lstat(path); e==nil { return "",fmt.Errorf("dangling rule symlink") }
-		parent,e:=filepath.EvalSymlinks(filepath.Dir(path))
-		if e!=nil || (parent!=root && !inside(parent)) { return "",fmt.Errorf("invalid rule parent") }
+	key, err := filepath.Rel(root, path)
+	if err != nil || key == "." || !filepath.IsLocal(key) {
+		return "", errRuleCachePath
 	}
-	return path,nil
+	return key, nil
 }
-func readPreviewFile(path string, pathErr error) ([]byte,error) {
-	if pathErr != nil { return nil,pathErr }
-	info,err:=os.Stat(path)
-	if err!=nil { return nil,err }
-	if !info.Mode().IsRegular() || info.Size()>maxPreviewBytes { return nil,fmt.Errorf("not a regular previewable file") }
-	f,err:=os.Open(path)
-	if err!=nil { return nil,err }
+
+func (s *Server) defaultRuleCachePath(filename string) (string, error) {
+	base := "rules"
+	if s.mode == "nikki" {
+		base = "ruleset"
+	}
+	legacy := filepath.Join(base, filename)
+	if _, err := s.ruleCacheKey(legacy); err == nil {
+		return "./" + legacy, nil
+	}
+	if s.rulesDir == "" {
+		return "", errRuleCachePath
+	}
+	return filepath.Abs(filepath.Join(s.rulesDir, filename))
+}
+
+// proxyProviderRoot is the core-relative directory where Mihomo/Nikki keep
+// proxy-provider caches. Miru validates paths here but never reads or deletes
+// the cache itself.
+func (s *Server) proxyProviderRoot() string {
+	return filepath.Join(s.ruleHome(), "proxy_providers")
+}
+
+func (s *Server) proxyProviderPathKey(path string) (string, error) {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return "", nil
+	}
+	if strings.ContainsAny(path, "\\\x00\r\n") {
+		return "", errProxyProviderPath
+	}
+	for part := range strings.SplitSeq(path, string(filepath.Separator)) {
+		if part == ".." {
+			return "", errProxyProviderPath
+		}
+	}
+	root, err := filepath.Abs(s.proxyProviderRoot())
+	if err != nil {
+		return "", errProxyProviderPath
+	}
+	if !filepath.IsAbs(path) {
+		path, err = filepath.Abs(filepath.Join(s.ruleHome(), path))
+		if err != nil {
+			return "", errProxyProviderPath
+		}
+	}
+	key, err := filepath.Rel(root, filepath.Clean(path))
+	if err != nil || key == "." || !filepath.IsLocal(key) {
+		return "", errProxyProviderPath
+	}
+	return key, nil
+}
+
+func (s *Server) validateProxyProviderPath(path string) error {
+	_, err := s.proxyProviderPathKey(path)
+	return err
+}
+
+func (s *Server) openRuleCache() (*os.Root, error) {
+	if s.rulesDir == "" {
+		return nil, errRuleCachePath
+	}
+	return os.OpenRoot(s.rulesDir)
+}
+
+func (s *Server) validateRuleCachePath(path string) error {
+	key, err := s.ruleCacheKey(path)
+	if err != nil {
+		return err
+	}
+	root, err := s.openRuleCache()
+	if err != nil {
+		return errRuleCachePath
+	}
+	defer root.Close()
+	if info, err := root.Stat(key); err == nil && info.Mode().IsRegular() {
+		return nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return errRuleCachePath
+	}
+	if _, err := root.Lstat(key); !errors.Is(err, os.ErrNotExist) {
+		return errRuleCachePath
+	}
+	if parent, err := root.Stat(filepath.Dir(key)); err != nil || !parent.IsDir() {
+		return errRuleCachePath
+	}
+	return nil
+}
+
+func (s *Server) readConfiguredRuleCache(path string) ([]byte, error) {
+	key, err := s.ruleCacheKey(path)
+	if err != nil {
+		return nil, err
+	}
+	return s.readRuleCache(key)
+}
+
+func (s *Server) readRuleCache(key string) ([]byte, error) {
+	if s.rulesDir == "" || key == "." || !filepath.IsLocal(key) {
+		return nil, errRuleCachePath
+	}
+	root, err := s.openRuleCache()
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	info, err := root.Stat(key)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > maxPreviewBytes {
+		return nil, errRuleCachePath
+	}
+	f, err := root.OpenFile(key, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
 	defer f.Close()
-	b,err:=io.ReadAll(io.LimitReader(f,maxPreviewBytes+1))
-	if len(b)>maxPreviewBytes { return nil,fmt.Errorf("ruleset exceeds preview limit") }
-	return b,err
+	info, err = f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() > maxPreviewBytes {
+		return nil, errRuleCachePath
+	}
+	b, err := io.ReadAll(io.LimitReader(f, maxPreviewBytes+1))
+	if len(b) > maxPreviewBytes {
+		return nil, errors.New("ruleset exceeds preview limit")
+	}
+	return b, err
 }
-func (s *Server) readSafePreview(path string) ([]byte,error) {
-	p,e:=s.safeRulePath(path)
-	return readPreviewFile(p,e)
+
+// unsharedRuleCacheKey returns the root-relative cache key for an HTTP
+// provider only when no remaining provider reads the same cache file.
+func (s *Server) unsharedRuleCacheKey(removed config.RuleProviderEntry, remaining []config.RuleProviderEntry) (string, error) {
+	if removed.Type != "http" {
+		return "", nil
+	}
+	key, err := s.ruleCacheKey(removed.Path)
+	if err != nil {
+		return "", nil
+	}
+	root, err := s.openRuleCache()
+	if err != nil {
+		return "", err
+	}
+	defer root.Close()
+	info, err := root.Lstat(key)
+	if errors.Is(err, os.ErrNotExist) || (err == nil && !info.Mode().IsRegular()) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	for _, ref := range remaining {
+		if ref.Path == "" {
+			return "", nil
+		}
+		other, err := s.ruleCacheKey(ref.Path)
+		if err != nil || other == key {
+			return "", nil
+		}
+		otherInfo, err := root.Stat(other)
+		if (err == nil && os.SameFile(info, otherInfo)) || (err != nil && !errors.Is(err, os.ErrNotExist)) {
+			return "", nil
+		}
+	}
+	return key, nil
+}
+
+func (s *Server) removeRuleCacheKey(key string) error {
+	if key == "." || !filepath.IsLocal(key) {
+		return errRuleCachePath
+	}
+	root, err := s.openRuleCache()
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	info, err := root.Lstat(key)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return errRuleCachePath
+	}
+	return root.Remove(key)
 }
