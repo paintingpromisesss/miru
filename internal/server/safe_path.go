@@ -65,7 +65,7 @@ func (s *Server) defaultRuleCachePath(filename string) (string, error) {
 		base = "ruleset"
 	}
 	legacy := filepath.Join(base, filename)
-	if _, err := s.ruleCacheKey(legacy); err == nil {
+	if key, err := s.ruleCacheKey(legacy); err == nil && key == filename {
 		return "./" + legacy, nil
 	}
 	if s.rulesDir == "" {

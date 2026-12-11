@@ -130,6 +130,8 @@ MIRU_VERSION=v1.0.1-rc.1 MIRU_ASSET_DIR=/tmp/miru-release sh /tmp/miru-release/i
 
 Settings are stored in `/etc/miru/miru.env` (mode 0600). Edit the file and restart the service to change settings. The installer displays the selected web address and port; the default CLI port is 8787.
 
+For 256 MB routers, start with the regular binary. Both procd and systemd support an optional `GOMEMLIMIT` in the same env file; it is a soft Go runtime target, not an RSS ceiling. See the [paired ARM64 preview measurement protocol](docs/router-memory.md).
+
 ---
 
 ## Configuration & CLI Flags
@@ -141,7 +143,7 @@ Settings are stored in `/etc/miru/miru.env` (mode 0600). Edit the file and resta
 | `-port` | `MIRU_PORT` | 8787 |
 | `-config` | `MIRU_CONFIG` | Mode-specific YAML path |
 | `-rules-dir` | `MIRU_RULES_DIR` | Mode-specific cache path |
-| `-mihomo-api` | `MIRU_MIHOMO_API` | http://127.0.0.1:9090 |
+| `-mihomo-api` | `MIRU_MIHOMO_API` | `auto`: Nikki uses the local controller in its current run profile; standalone uses http://127.0.0.1:9090 |
 | `-mihomo-secret` | `MIRU_MIHOMO_SECRET` | Auto-read if omitted |
 | `-github-token` | `MIRU_GITHUB_TOKEN` | Optional GitHub token |
 | `-github-proxy` | `MIRU_GITHUB_PROXY` | auto in standalone; none in Nikki |
@@ -167,7 +169,7 @@ With `-bind 192.168.0.1`, either set `MIRU_PASSWORD` or explicitly select `-no-a
 
 ## API Endpoints
 
-API responses are JSON; the health endpoint returns plain text. Authenticate with HTTP Basic when enabled. Every admin request other than GET or HEAD must send exactly one `Origin` header matching the configured scheme, host and effective port; script clients send it alongside their credentials. Missing or mismatched Origin returns `403` before the action starts.
+API responses are JSON except for the plain-text health endpoint and ruleset export. Authenticate with HTTP Basic when enabled. Every admin request other than GET or HEAD must send exactly one `Origin` header matching the configured scheme, host and effective port; script clients send it alongside their credentials. Missing or mismatched Origin returns `403` before the action starts.
 
 | Method & Path | Description |
 |---|---|
@@ -176,8 +178,10 @@ API responses are JSON; the health endpoint returns plain text. Authenticate wit
 | `POST /api/catalog/refresh` | Explicit protected refresh of the selected catalog snapshot |
 | `POST /api/rules` | Register rule-provider and add `RULE-SET` before `MATCH`; optional `index` selects the position |
 | `DELETE /api/rules` | Delete rule and provider (`?name=<name>&delete_file=true` to purge disk file) |
-| `PUT /api/rules` | Edit ruleset routing and provider settings; optional `index` repositions the first matching route |
-| `POST /api/rules/preview` | Preview exactly one catalog item or registered rule-provider selector |
+| `POST /api/rules/preview` | [Search a versioned ruleset in pages of up to 500](docs/ruleset-preview.md) by catalog item or registered provider |
+| `POST /api/rules/preview/export` | Download the complete decoded ruleset as plain text in preview order |
+| `PUT /api/rules` | Edit one ruleset route by `route_index`; optional `index` places it before another row |
+| `GET/POST/PUT/DELETE /api/inline-rulesets` | [Manage inline classical payloads and their optional routes](docs/inline-rulesets.md) |
 | `POST /api/domains` | Add a contiguous batch of domain routes before `MATCH`, or at an optional `index` |
 | `POST/PUT/DELETE /api/raw-rules` | Edit individual routes; `index` is required for updates and deletes |
 | `POST /api/raw-rules/move` | Reorder routes |
@@ -185,9 +189,36 @@ API responses are JSON; the health endpoint returns plain text. Authenticate wit
 | `POST/PUT/DELETE /api/proxy-providers` | Manage proxy sources |
 | `POST /api/quic/global` | Toggle global QUIC blocking |
 | `POST /api/reload` | Apply configuration using current mode |
+| `POST /api/providers/refresh` | Update one registered HTTP rule/proxy provider; no YAML edit, restart or catalog refresh |
 | `GET /api/mihomo/status` | Core status |
 | `GET /healthz` | Service health/version (no credentials required) |
 | `GET /` | Embedded single-page Web UI |
+
+### Editing a specific configuration revision
+
+Read the opaque `revision` from `GET /api/local` and send its exact value,
+including quotes, as `If-Match` on configuration writes. Positional
+`PUT/DELETE /api/raw-rules` and `POST /api/raw-rules/move` also require
+`X-Miru-Expected-Rule` with the percent-encoded original YAML rule at the
+source index. For `PUT /api/rules` with `route_index`, this header is the
+original rule at **that source row**, even when a separate `index` chooses
+where to move it. Without `route_index`, a legacy request with an explicit
+placement uses the insertion anchor, or an empty header for the end. Do not retry a
+`409` automatically: reload the new revision and review the intended edit.
+Missing preconditions return `428`.
+
+### Update a single provider
+
+Use **Update provider** in Rulesets → Installed (rule provider) or Advanced
+(proxy provider). It sends `POST /api/providers/refresh` with
+`{"kind":"rules","name":"my-list"}` or `{"kind":"proxies","name":"my-source"}`.
+The admin credentials and exact trusted Origin are required as for other
+actions. An optional `If-Match` pins the selection to the current view.
+The server sends exactly one PUT to Mihomo, then reads the selected provider's
+reported item count and last-update time. A successful response does **not**
+guarantee that the upstream contents changed. A timeout or missing status is
+reported without assuming success. Updates are unavailable for file and
+inline providers. Catalog Refresh is independent.
 
 ### Provider write semantics
 
@@ -195,6 +226,23 @@ API responses are JSON; the health endpoint returns plain text. Authenticate wit
 fields present in the request. Omitted fields and explicit `null` keep their
 current value; a partial PUT therefore preserves the rest of the provider.
 Comments and unknown YAML keys are kept.
+
+For HTTP **rule** providers, changing the URL, behavior, or format also assigns
+a fresh file under the configured rules directory. A routing-only edit keeps
+the existing path. The old file is not renamed, removed, or overwritten by
+Miru: rollback and other providers can continue to use it. After successful
+edits, review any unused files separately before reclaiming disk space.
+A new registration never adopts a pre-existing or reserved cache path by
+name: an automatically chosen name is replaced; an occupied explicit path
+returns `409`.
+
+Catalog status separates **Registered**, **Route saved**, and **Cached** (a
+regular file at the matched provider’s configured path). Saved routing is
+not proof that the core is currently running it. **Version unknown** means
+there is no verified comparison, even if the cached and repository sizes
+match; **Size differs** proves only that the bytes differ. In the API,
+`comparison` is `unknown` or `different`; the legacy `has_diff: false`
+must not be treated as proof of equality.
 
 `health_check.expected_status` is a string supporting `204`, `200/204`, and
 inclusive ranges such as `200-299`. A JSON number is accepted for compatibility
@@ -226,9 +274,14 @@ curl -X POST http://127.0.0.1:8787/api/rules \
 `index`. Omit it, or send `-1`, to insert before the first `MATCH` (or at the
 end when no fallback exists). Later positions are rejected when they would put
 a route after `MATCH` or add a second fallback. `PUT /api/rules` accepts the
-same optional `index` and moves the first matching route; omitting it keeps the
-current position. A domain batch remains contiguous and skips domains already
-present.
+same optional `index` and a separate zero-based `route_index` identifying the
+row to move; omitting `index` keeps that row in place. Name-only edits are
+accepted for a new or unique route but rejected when more than one matches.
+Boolean `no_resolve` toggles only that option, including for classical
+rulesets; omit it on PUT to preserve the original options. For example,
+`{"name":"shared","route_index":3,"index":0,"proxy_group":"DIRECT","no_resolve":false}`
+moves the fourth route before the first and preserves other options such as
+`src`. A domain batch remains contiguous and skips domains already present.
 
 ```sh
 curl -X POST http://127.0.0.1:8787/api/rules \
@@ -254,7 +307,7 @@ fallback stays inherited.
 
 ## Building from Source
 
-Requires Go 1.26.11 or later. Node.js is needed only at build time to bundle local CSS.
+Requires Go 1.26.12 or later. Node.js is needed only at build time to bundle local CSS.
 
 ```sh
 # Clone repository
@@ -281,3 +334,25 @@ make build-linux-amd64    # x86-64
 ## License
 
 MIT License. See [LICENSE](LICENSE) for details.
+
+### Regression checks
+
+Match CI locally with the Go toolchain from `go.mod` and Node/npm from
+`web/package.json`. Dependency and browser installation require a network
+connection; the regression fixtures run without a live catalog or router.
+
+```sh
+go mod download
+npm --prefix web ci --ignore-scripts --no-audit --no-fund
+web/node_modules/.bin/playwright install chromium
+go test -short -race -count=1 -cover ./...
+go vet ./...
+node web/check-ui.cjs
+node web/browser-smoke.cjs
+make build-linux
+```
+
+Live catalog checks are separate and off by default. To run one explicitly,
+use the **Live upstream checks** workflow or run
+`MIRU_LIVE_TESTS=1 go test -count=1 -v -run '^TestCatalogLiveFetch$' ./internal/catalog`.
+A live network or HTTP error fails that check.

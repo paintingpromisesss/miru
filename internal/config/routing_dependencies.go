@@ -36,6 +36,7 @@ type RoutingGroup struct {
 	Proxies             []string
 	Use                 []string
 	DialerProxy         string
+	IncludeAll          bool
 	IncludeAllProxies   bool
 	IncludeAllProviders bool
 	Filter              string
@@ -248,10 +249,11 @@ func (v *RoutingView) loadGroups(section *yaml.Node) error {
 			Proxies:             scalarList(item, "proxies"),
 			Use:                 scalarList(item, "use"),
 			DialerProxy:         strings.TrimSpace(scalarField(item, "dialer-proxy")),
+			IncludeAll:          boolField(item, "include-all"),
 			IncludeAllProxies:   boolField(item, "include-all-proxies"),
 			IncludeAllProviders: boolField(item, "include-all-providers"),
-			Filter:              strings.TrimSpace(scalarField(item, "filter")),
-			ExcludeFilter:       strings.TrimSpace(scalarField(item, "exclude-filter")),
+			Filter:              scalarField(item, "filter"),
+			ExcludeFilter:       scalarField(item, "exclude-filter"),
 			Strategy:            strings.TrimSpace(scalarField(item, "strategy")),
 			Location:            location,
 		})
@@ -283,8 +285,8 @@ func (v *RoutingView) loadProxyProviders(section *yaml.Node) error {
 			Type:                strings.TrimSpace(scalarField(value, "type")),
 			Proxy:               strings.TrimSpace(scalarField(value, "proxy")),
 			OverrideDialerProxy: overrideDialer,
-			Filter:              strings.TrimSpace(scalarField(value, "filter")),
-			ExcludeFilter:       strings.TrimSpace(scalarField(value, "exclude-filter")),
+			Filter:              scalarField(value, "filter"),
+			ExcludeFilter:       scalarField(value, "exclude-filter"),
 			ExcludeType:         strings.TrimSpace(scalarField(value, "exclude-type")),
 			Location:            location,
 		})
@@ -577,6 +579,7 @@ func (g RoutingGroup) RoutingEquivalent(o RoutingGroup) bool {
 		equalStrings(g.Proxies, o.Proxies) &&
 		equalStrings(g.Use, o.Use) &&
 		g.DialerProxy == o.DialerProxy &&
+		g.IncludeAll == o.IncludeAll &&
 		g.IncludeAllProxies == o.IncludeAllProxies &&
 		g.IncludeAllProviders == o.IncludeAllProviders &&
 		g.Filter == o.Filter &&

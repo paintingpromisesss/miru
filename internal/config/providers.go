@@ -9,14 +9,15 @@ import (
 )
 
 type RuleProviderEntry struct {
-	Name           string `json:"name"`
-	Type           string `json:"type"`
-	Behavior       string `json:"behavior"`
-	Format         string `json:"format"`
-	ExplicitFormat bool   `json:"-"`
-	URL            string `json:"url"`
-	Path           string `json:"path"`
-	Interval       int    `json:"interval"`
+	Name           string   `json:"name"`
+	Type           string   `json:"type"`
+	Behavior       string   `json:"behavior"`
+	Format         string   `json:"format"`
+	ExplicitFormat bool     `json:"-"`
+	URL            string   `json:"url"`
+	Path           string   `json:"path"`
+	Interval       int      `json:"interval"`
+	Payload        []string `json:"-"`
 }
 
 func (e *YAMLEditor) GetRuleProviders() []RuleProviderEntry {
@@ -40,7 +41,7 @@ func ruleProviderEntryFromNode(key, val *yaml.Node) RuleProviderEntry {
 		Name:     key.Value,
 		Type:     "http",
 		Behavior: "domain",
-		Format:   "mrs",
+		Format:   "yaml", // Mihomo uses YAML when an existing non-inline provider omits format.
 		Interval: 86400,
 	}
 	if val.Kind != yaml.MappingNode {
@@ -67,6 +68,16 @@ func ruleProviderEntryFromNode(key, val *yaml.Node) RuleProviderEntry {
 			}
 		}
 	}
+	if entry.Type == "inline" {
+		entry.Interval = 0
+		if !entry.ExplicitFormat {
+			entry.Format = ""
+		}
+		if rows, _ := mappingValue(val, "payload"); rows != nil && rows.Kind == yaml.SequenceNode {
+			entry.Payload, _ = sequenceRules(rows.Content)
+		}
+	}
+
 	return entry
 }
 

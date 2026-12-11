@@ -59,33 +59,6 @@ func (c *Catalog) fetchTree(ctx context.Context) ([]GitHubFile, error) {
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode == http.StatusNotFound && pathPrefix != "" {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		resp.Body.Close()
-		treeRef = ref
-		pathPrefix = ""
-		apiURL = fmt.Sprintf("https://api.github.com/repos/%s/git/trees/%s?recursive=1", repo, treeRef)
-		req, err = http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
-		if err != nil {
-			return nil, fmt.Errorf("cannot create fallback tree request")
-		}
-		req.Header.Set("Accept", "application/vnd.github+json")
-		req.Header.Set("User-Agent", "miru-openwrt-mihomo-manager")
-		if c.token != "" {
-			req.Header.Set("Authorization", "Bearer "+c.token)
-		}
-		resp, err = c.client.Do(req)
-		if err != nil {
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			return nil, fmt.Errorf("github api request failed")
-		}
-		defer resp.Body.Close()
-	}
-
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if err != nil {
 		if ctx.Err() != nil {

@@ -114,7 +114,7 @@ func TestProviderReadsHideSourcesAndPartialEditsPreserveThem(t *testing.T) {
 		t.Fatalf("explicit proxy replacement failed: %d: %s", rec.Code, rec.Body.String())
 	}
 	saved, _ = os.ReadFile(cfgPath)
-	for _, want := range []string{"token=new-rule-dummy", "token=new-proxy-dummy", "path: ./rules/rules1.mrs", "path: ./proxy_providers/sub1.yaml", "Bearer header-dummy-secret", "custom-rule-key: keep"} {
+	for _, want := range []string{"token=new-rule-dummy", "token=new-proxy-dummy", "path: ./rules/miru-", "path: ./proxy_providers/sub1.yaml", "Bearer header-dummy-secret", "custom-rule-key: keep"} {
 		if !bytes.Contains(saved, []byte(want)) {
 			t.Fatalf("explicit replacement lost %q:\n%s", want, saved)
 		}

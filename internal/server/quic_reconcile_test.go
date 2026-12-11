@@ -53,7 +53,7 @@ func newQuicTestServer(t *testing.T, rules string) (*Server, *http.ServeMux, str
 	}
 	s := New(Config{Editor: editor, ConfigPath: path, RulesDir: rulesDir, Apply: func() error { return nil }})
 	mux := http.NewServeMux()
-	s.RegisterRoutes(mux)
+	registerCurrentClientRoutes(s, mux)
 	return s, mux, path
 }
 

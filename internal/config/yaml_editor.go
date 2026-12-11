@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 
@@ -80,39 +79,7 @@ func (e *YAMLEditor) Save() error {
 		return e.saveSink(buf.Bytes())
 	}
 
-	dir := filepath.Dir(e.path)
-	tmpFile, err := os.CreateTemp(dir, "mihomo-cfg-*.tmp")
-	if err != nil {
-		return fmt.Errorf("create temp config: %w", err)
-	}
-	tmpName := tmpFile.Name()
-	defer os.Remove(tmpName)
-	if info, err := os.Stat(e.path); err == nil {
-		if err := tmpFile.Chmod(info.Mode().Perm() & 0600); err != nil {
-			tmpFile.Close()
-			return fmt.Errorf("secure temp config: %w", err)
-		}
-	}
-
-	if _, err := tmpFile.Write(buf.Bytes()); err != nil {
-		tmpFile.Close()
-		os.Remove(tmpName)
-		return fmt.Errorf("write temp config: %w", err)
-	}
-	if err := tmpFile.Sync(); err != nil {
-		tmpFile.Close()
-		return fmt.Errorf("sync temp config: %w", err)
-	}
-	if err := tmpFile.Close(); err != nil {
-		os.Remove(tmpName)
-		return fmt.Errorf("close temp config: %w", err)
-	}
-
-	if err := os.Rename(tmpName, e.path); err != nil {
-		return fmt.Errorf("replace config atomically: %w", err)
-	}
-
-	return nil
+	return AtomicBytes(e.path, buf.Bytes())
 }
 
 func (e *YAMLEditor) getDocRoot() *yaml.Node {

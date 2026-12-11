@@ -47,6 +47,9 @@ func TestProviderConfirmation(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			var reloads, rules, proxies atomic.Int32
+			var active atomic.Value // publish fixture rows only after the mocked PUT
+			dir := t.TempDir()
+			path := filepath.Join(dir, "config.yaml")
 			cached := time.Now().Add(-time.Hour)
 			controller := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Header.Get("Authorization") != "Bearer local-test-secret" {
@@ -60,7 +63,27 @@ func TestProviderConfirmation(t *testing.T) {
 						http.Error(w, "private controller message", http.StatusServiceUnavailable)
 						return
 					}
+					cfg, e := os.ReadFile(path)
+					if e != nil {
+						t.Error(e)
+					}
+					view, e := parseRoutingView(cfg, "standalone")
+					if e != nil {
+						t.Error(e)
+					}
+					rows := make([]coreRule, 0, len(view.rules))
+					for _, raw := range view.rules {
+						fields := strings.Split(raw, ",")
+						rule := coreRule{Type: strings.ReplaceAll(fields[0], "-", ""), Proxy: fields[len(fields)-1]}
+						if len(fields) > 2 {
+							rule.Payload = fields[1]
+						}
+						rows = append(rows, rule)
+					}
+					active.Store(rows)
 					w.WriteHeader(tc.reloadStatus)
+				case "GET /rules":
+					_ = json.NewEncoder(w).Encode(map[string]any{"rules": active.Load()})
 				case "GET /providers/rules":
 					if reloads.Load() == 0 {
 						t.Error("readiness was checked before reload")
@@ -91,8 +114,6 @@ func TestProviderConfirmation(t *testing.T) {
 			}))
 			defer controller.Close()
 
-			dir := t.TempDir()
-			path := filepath.Join(dir, "config.yaml")
 			cache := filepath.Join(dir, "example.mrs")
 			for path, contents := range map[string]string{path: confirmationYAML, cache: "original cache"} {
 				if err := os.WriteFile(path, []byte(contents), 0600); err != nil {
@@ -105,7 +126,7 @@ func TestProviderConfirmation(t *testing.T) {
 			}
 			s := New(Config{Editor: editor, ConfigPath: path, RulesDir: dir, MihomoAPI: controller.URL})
 			mux := http.NewServeMux()
-			s.RegisterRoutes(mux)
+			registerCurrentClientRoutes(s, mux)
 			w := httptest.NewRecorder()
 			mux.ServeHTTP(w, httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body)))
 			if tc.wantError == "" {
@@ -125,6 +146,21 @@ func TestProviderConfirmation(t *testing.T) {
 					if _, err := os.Stat(path + ".miru.bak"); !os.IsNotExist(err) {
 						t.Fatalf("manual reload created a backup: %v", err)
 					}
+				}
+			}
+			op := s.traces.lookup(w.Header().Get("X-Miru-Operation"))
+			if op == nil {
+				t.Fatal("missing operation trace")
+			}
+			trace := op.snapshot()
+			switch tc.name {
+			case "unready on manual reload":
+				if trace.FirstFailure == nil || trace.FirstFailure.Stage != "providers" || trace.FirstFailure.Code != "provider_unready" || trace.Providers != "unconfirmed" || trace.Rollback != "not_needed" {
+					t.Fatalf("bad unready diagnostic: %+v", trace)
+				}
+			case "removal and failed recovery":
+				if trace.FirstFailure == nil || trace.FirstFailure.Stage != "providers" || trace.Rollback != "failed" {
+					t.Fatalf("bad recovery diagnostic: %+v", trace)
 				}
 			}
 			if got := int(reloads.Load()); got != tc.wantReloads {

@@ -279,7 +279,7 @@ func newRulePlacementServer(t *testing.T, source string) (*Server, *http.ServeMu
 	}
 	s := New(Config{Editor: editor, ConfigPath: path, Apply: func() error { return nil }})
 	mux := http.NewServeMux()
-	s.RegisterRoutes(mux)
+	registerCurrentClientRoutes(s, mux)
 	return s, mux, path
 }
 

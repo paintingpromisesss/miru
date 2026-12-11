@@ -2,13 +2,10 @@ package mrs
 
 import (
 	"bytes"
-	"encoding/binary"
+	"context"
 	"errors"
-	"fmt"
-	"io"
 	"strings"
 
-	"github.com/klauspost/compress/zstd"
 	"gopkg.in/yaml.v3"
 )
 
@@ -42,7 +39,7 @@ func DecodeAny(data []byte) (*DecodedRuleSet, error) {
 		return Decode(data)
 	}
 	if len(data) >= 4 && bytes.HasPrefix(data, MagicBytes[:3]) && data[3] < ' ' && !strings.ContainsRune("\t\r\n", rune(data[3])) {
-		return decodeStream(bytes.NewReader(data))
+		return DecodeMRS(data)
 	}
 
 	if len(data) > maxPreviewMemory || bytes.IndexByte(data, 0) >= 0 {
@@ -85,92 +82,25 @@ func DecodeAny(data []byte) (*DecodedRuleSet, error) {
 
 // DecodeMRS accepts raw or compressed MRS without trying text formats.
 func DecodeMRS(data []byte) (*DecodedRuleSet, error) {
-	if bytes.HasPrefix(data, MagicBytes[:3]) {
-		return decodeStream(bytes.NewReader(data))
-	}
-	return Decode(data)
+	return collectMRS(data, true)
 }
 
-// Decode parses an MRS binary stream (zstd compressed) and returns the rules list.
+// Decode reads zstd-compressed MRS.
 func Decode(data []byte) (*DecodedRuleSet, error) {
-	reader, err := zstd.NewReader(bytes.NewReader(data), zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(maxPreviewMemory))
-	if err != nil {
-		return nil, fmt.Errorf("zstd init: %w", err)
-	}
-	defer reader.Close()
-	return decodeStream(reader)
+	return collectMRS(data, false)
 }
 
-func decodeStream(reader io.Reader) (*DecodedRuleSet, error) {
-	var magic [4]byte
-	if _, err := io.ReadFull(reader, magic[:]); err != nil {
-		return nil, fmt.Errorf("read magic: %w", err)
+// VisitMRS visits the effective rules of raw or compressed MRS. It returns the
+// rule type and actual emitted count on success, not the source header count.
+// Domains use stable encoded trie order (DecodeMRS instead sorts its output).
+// IP prefixes use source range order. A nil callback validates and counts.
+// Callback strings may be retained. On error callers must discard partial
+// results; context cancellation and errors returned by the visitor stop work.
+func VisitMRS(ctx context.Context, data []byte, visit func(string) error) (RuleType, int, error) {
+	sink := ruleSink{ctx: ctx, visit: visit}
+	kind, _, err := walkMRS(ctx, data, true, &sink)
+	if err != nil {
+		return "", 0, err
 	}
-	if !bytes.Equal(magic[:3], MagicBytes[:3]) {
-		return nil, ErrInvalidMagic
-	}
-	if magic[3] != MagicBytes[3] {
-		return nil, ErrInvalidVersion
-	}
-
-	var behaviorByte [1]byte
-	if _, err := io.ReadFull(reader, behaviorByte[:]); err != nil {
-		return nil, fmt.Errorf("read behavior: %w", err)
-	}
-
-	var count int64
-	if err := binary.Read(reader, binary.BigEndian, &count); err != nil {
-		return nil, fmt.Errorf("read count: %w", err)
-	}
-
-	if count < 0 || count > maxPreviewRules {
-		return nil, fmt.Errorf("ruleset count %d exceeds preview limit %d", count, maxPreviewRules)
-	}
-
-	// Extra payload (reserved in MRS spec)
-	var extraLen int64
-	if err := binary.Read(reader, binary.BigEndian, &extraLen); err != nil {
-		return nil, fmt.Errorf("read extra length: %w", err)
-	}
-	if extraLen < 0 || extraLen > maxPreviewMemory {
-		return nil, errors.New("invalid extra payload length")
-	}
-	if _, err := io.CopyN(io.Discard, reader, extraLen); err != nil {
-		return nil, fmt.Errorf("read extra: %w", err)
-	}
-
-	res := &DecodedRuleSet{
-		Count: int(count),
-	}
-
-	switch behaviorByte[0] {
-	case 0:
-		res.Type = TypeDomain
-		domains, err := readDomainSet(reader)
-		if err != nil {
-			return nil, fmt.Errorf("decode domain set: %w", err)
-		}
-		res.Rules = domains
-
-	case 1:
-		res.Type = TypeIPCIDR
-		cidrs, err := readIPCIDRSet(reader)
-		if err != nil {
-			return nil, fmt.Errorf("decode ipcidr set: %w", err)
-		}
-		res.Rules = cidrs
-
-	default:
-		return nil, fmt.Errorf("%w: %d", ErrInvalidBehavior, behaviorByte[0])
-	}
-
-	// Read through the end of the stream so zstd can validate the frame trailer.
-	var tail [1]byte
-	if _, err := io.ReadFull(reader, tail[:]); err != io.EOF {
-		if err != nil {
-			return nil, fmt.Errorf("read MRS trailer: %w", err)
-		}
-		return nil, errors.New("unexpected trailing MRS data")
-	}
-	return res, nil
+	return kind, sink.count, nil
 }

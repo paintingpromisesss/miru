@@ -123,6 +123,12 @@ def run_suite(root, shell, busybox):
         return out, values
 
     write_manifest()
+    config_env = etc / 'miru/miru.env'
+    config_env.write_text("GOMEMLIMIT='48MiB'\n")
+    assert run()[1].get('GOMEMLIMIT') == '48MiB'
+    assert run(GOMEMLIMIT='64MiB')[1].get('GOMEMLIMIT') == '64MiB'
+    assert 'GOMEMLIMIT' not in run(GOMEMLIMIT='')[1]
+    config_env.unlink()
     for machine, arch in dict(x86_64='amd64', amd64='amd64', aarch64='arm64', arm64='arm64', armv7l='arm',
                               armv8l='arm', mips='mips', mipsel='mipsle', mipsle='mipsle').items():
         for upx, suffix in [('0', ''), ('1', '-upx')]:

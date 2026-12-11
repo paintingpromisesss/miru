@@ -10,6 +10,9 @@ import (
 // subscription token in its path or query, so it is never serialized for
 // display or reuse by a client.
 type RuleProviderResponse struct {
+	Refreshable   bool   `json:"refreshable"`
+	CacheExists   bool   `json:"cache_exists"`
+	CacheSize     int64  `json:"cache_size,omitempty"`
 	Name          string `json:"name"`
 	Type          string `json:"type"`
 	Behavior      string `json:"behavior"`
@@ -29,6 +32,7 @@ type HealthCheckResponse struct {
 }
 
 type ProxyProviderResponse struct {
+	Refreshable   bool                 `json:"refreshable"`
 	Name          string               `json:"name"`
 	Type          string               `json:"type"`
 	Path          string               `json:"path"`
@@ -52,6 +56,7 @@ func projectRuleProviders(entries []config.RuleProviderEntry) []RuleProviderResp
 			Path:          entry.Path,
 			Interval:      entry.Interval,
 			URLConfigured: strings.TrimSpace(entry.URL) != "",
+			Refreshable:   manualHTTPSource(entry.Type, entry.URL),
 		}
 	}
 	return out
@@ -70,6 +75,7 @@ func projectProxyProviders(entries []config.ProxyProviderEntry) []ProxyProviderR
 			ExcludeType:   entry.ExcludeType,
 			Proxy:         entry.Proxy,
 			URLConfigured: strings.TrimSpace(entry.URL) != "",
+			Refreshable:   manualHTTPSource(entry.Type, entry.URL) && (entry.HealthCheck == nil || entry.HealthCheck.URL == "" || manualHTTPSource("http", entry.HealthCheck.URL)),
 		}
 		if entry.HealthCheck != nil {
 			out[i].HealthCheck = &HealthCheckResponse{

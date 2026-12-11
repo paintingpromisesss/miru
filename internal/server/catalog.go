@@ -3,12 +3,11 @@ package server
 import (
 	"crypto/sha256"
 	"fmt"
-	"io/fs"
 	"net/http"
 	"net/url"
-	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"miru/internal/catalog"
 	"miru/internal/config"
@@ -30,14 +29,9 @@ type CatalogItemResponse struct {
 	ProviderName string `json:"provider_name,omitempty"`
 	BlockQUIC    bool   `json:"block_quic"`
 	Downloaded   bool   `json:"downloaded"`
-	HasDiff      bool   `json:"has_diff"`
+	HasDiff      bool   `json:"has_diff"` // true only for a proven difference; false does not imply equality
+	Comparison   string `json:"comparison"`
 	DiskSize     int64  `json:"disk_size,omitempty"`
-}
-
-func cleanURL(u string) string {
-	u = strings.TrimSpace(u)
-	u = strings.TrimSuffix(u, "/")
-	return u
 }
 
 // catalogDisplayURL keeps the public source path while dropping any userinfo,
@@ -77,7 +71,15 @@ func splitCatalogItemID(id string) (uint64, bool) {
 
 func (s *Server) catalogByID(id string) (*catalog.Catalog, string, bool) {
 	if id == "" || id == "default" {
-		return s.catalog, "default", s.catalog != nil
+		if s.catalog == nil {
+			return nil, "", false
+		}
+		for _, name := range []string{"metacubex", "tachyon"} {
+			if s.catalog == s.catalogs[name] {
+				return s.catalog, name, true
+			}
+		}
+		return s.catalog, "default", true
 	}
 	c, ok := s.catalogs[id]
 	return c, id, ok
@@ -121,39 +123,54 @@ func (s *Server) handleCatalog(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "Use POST /api/catalog/refresh to refresh the catalog")
 		return
 	}
-	selected := s.catalog
-	catalogID := "default"
-	if source := query.Get("source"); source != "" && source != "default" {
-		var ok bool
-		selected, ok = s.catalogs[source]
-		if !ok {
+	selected, catalogID, ok := s.catalogByID(query.Get("source"))
+	if !ok {
+		if source := query.Get("source"); source != "" && source != "default" {
 			writeError(w, http.StatusBadRequest, "Unknown catalog")
-			return
+		} else {
+			writeError(w, http.StatusServiceUnavailable, "Catalog unavailable")
 		}
-		catalogID = source
-	}
-	if selected == nil {
-		writeError(w, http.StatusServiceUnavailable, "Catalog unavailable")
-		return
-	}
-	if r.Method == http.MethodHead {
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.WriteHeader(http.StatusOK)
 		return
 	}
 
-	// The admin listener protects POST. Refresh never enters a config transaction.
-	var refreshFailed bool
+	// A shared failure cooldown applies across aliases. Neither GET nor HEAD
+	// initiates or waits for a fetch; only the protected POST may refresh.
 	if refresh {
-		refreshFailed = selected.Refresh(r.Context()) != nil
+		_ = selected.Refresh(r.Context())
 		if r.Context().Err() != nil {
 			return
 		}
 	}
-	snapshot := selected.Snapshot()
+	var snapshot catalog.Snapshot
+	if r.Method == http.MethodHead {
+		if _, err := s.readSnapshot(); err != nil {
+			writeError(w, http.StatusInternalServerError, "Could not read catalog routing status")
+			return
+		}
+		snapshot = selected.Metadata()
+	} else {
+		snapshot = selected.Snapshot()
+	}
 	const refreshWarning = "Catalog refresh failed"
-	if refreshFailed && snapshot.LoadedAt.IsZero() {
-		writeError(w, http.StatusBadGateway, refreshWarning)
+	retrySeconds := int64((snapshot.RetryAfter + time.Second - 1) / time.Second)
+	if retrySeconds > 0 {
+		w.Header().Set("Retry-After", strconv.FormatInt(retrySeconds, 10))
+	}
+	if r.Method == http.MethodHead {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		if snapshot.Failed && snapshot.LoadedAt.IsZero() {
+			w.WriteHeader(http.StatusBadGateway)
+		} else {
+			w.WriteHeader(http.StatusOK)
+		}
+		return
+	}
+	if snapshot.Failed && snapshot.LoadedAt.IsZero() {
+		message := refreshWarning
+		if retrySeconds > 0 {
+			message += fmt.Sprintf("; retry in %d s", retrySeconds)
+		}
+		writeError(w, http.StatusBadGateway, message)
 		return
 	}
 	if r.Context().Err() != nil {
@@ -166,42 +183,28 @@ func (s *Server) handleCatalog(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	diskFiles := make(map[string]int64)
+	// Index actual source tuples once. Catalog reads never walk the cache or
+	// fetch content. If several providers use one source, prefer a saved route.
+	bySource := make(map[ruleSource]*config.RuleProviderEntry, len(providers))
+	for i := range providers {
+		p := &providers[i]
+		key := sourceOf(*p)
+		if p.Type != "http" || !key.complete() {
+			continue
+		}
+		old := bySource[key]
+		if old == nil || activeSet[p.Name] && !activeSet[old.Name] {
+			bySource[key] = p
+		}
+	}
 	root, _ := s.openRuleCache()
 	if root != nil {
 		defer root.Close()
-		entries, _ := fs.ReadDir(root.FS(), ".")
-		for _, entry := range entries {
-			if !entry.IsDir() {
-				if info, err := root.Lstat(entry.Name()); err == nil && info.Mode().IsRegular() {
-					diskFiles[strings.ToLower(entry.Name())] = info.Size()
-				}
-			}
-		}
 	}
-
+	facts := make(map[string]cacheFile)
 	items := make([]CatalogItemResponse, len(snapshot.Files))
 	for i, f := range snapshot.Files {
-		cleanName := f.Name
-		// Identify the provider, not just a same-named catalog item.
-		// A registered provider (or an existing cache) is not an active route.
-		var matchedProv *config.RuleProviderEntry
-		for _, prov := range providers {
-			if f.Behavior != "" && prov.Behavior != f.Behavior {
-				continue
-			}
-			matches := f.URL != "" && prov.URL != "" && cleanURL(f.URL) == cleanURL(prov.URL)
-			if !matches && (f.URL == "" || prov.URL == "") {
-				matches = prov.Name == f.Name || prov.Name == f.Category+"-"+f.Name
-			}
-			if !matches {
-				continue
-			}
-			if matchedProv == nil || (activeSet[prov.Name] && !activeSet[matchedProv.Name]) {
-				p := prov
-				matchedProv = &p
-			}
-		}
+		matchedProv := bySource[ruleSource{f.URL, f.Behavior, f.Format}]
 		providerName, appliedName := "", ""
 		isApplied := false
 		if matchedProv != nil {
@@ -212,49 +215,23 @@ func (s *Server) handleCatalog(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		var downloaded bool
-		var hasDiff bool
-		var diskSize int64
-
-		if root != nil && matchedProv != nil {
-			if key, err := s.ruleCacheKey(matchedProv.Path); err == nil {
-				if info, err := root.Stat(key); err == nil && info.Mode().IsRegular() {
-					downloaded = true
-					diskSize = info.Size()
-					hasDiff = f.Size > 0 && diskSize != int64(f.Size)
-				}
+		var file cacheFile
+		if matchedProv != nil && matchedProv.Path != "" {
+			var ok bool
+			file, ok = facts[matchedProv.Path]
+			if !ok {
+				file = s.cacheFileAt(root, matchedProv.Path)
+				facts[matchedProv.Path] = file
 			}
 		}
-		candidates := make([]string, 0, 5)
-		if matchedProv != nil {
-			if matchedProv.Path != "" {
-				candidates = append(candidates, filepath.Base(matchedProv.Path))
-			}
-			candidates = append(candidates, matchedProv.Name)
-		}
-		candidates = append(candidates, cleanName)
-		if f.Path != "" {
-			candidates = append(candidates, filepath.Base(f.Path))
-		}
-		if f.Category != "" {
-			candidates = append(candidates, f.Category+"-"+cleanName)
-		}
-
-		for _, cand := range candidates {
-			if downloaded {
-				break
-			}
-			if ok, sz, diff := checkDiskCandidate(cand, diskFiles, f.Size); ok {
-				downloaded = true
-				diskSize = sz
-				hasDiff = diff
-				break
-			}
+		comparison := "unknown"
+		if file.exists && f.Size > 0 && int64(f.Size) != file.size {
+			comparison = "different"
 		}
 
 		items[i] = CatalogItemResponse{
 			ID:           catalogItemID(catalogID, snapshot.Generation, f),
-			Name:         cleanName,
+			Name:         f.Name,
 			AppliedName:  appliedName,
 			Path:         f.Path,
 			Category:     f.Category,
@@ -267,27 +244,29 @@ func (s *Server) handleCatalog(w http.ResponseWriter, r *http.Request) {
 			Registered:   matchedProv != nil,
 			ProviderName: providerName,
 			BlockQUIC:    isApplied && quicSet[appliedName],
-			Downloaded:   downloaded,
-			HasDiff:      hasDiff,
-			DiskSize:     diskSize,
+			Downloaded:   file.exists,
+			HasDiff:      comparison == "different",
+			Comparison:   comparison,
+			DiskSize:     file.size,
 		}
 	}
 
 	var loadedAt, warning string
 	if !snapshot.LoadedAt.IsZero() {
-		loadedAt = snapshot.LoadedAt.Format("2006-01-02 15:04:05")
+		loadedAt = snapshot.LoadedAt.UTC().Format(time.RFC3339)
 	}
-	if refreshFailed || snapshot.Failed {
+	if snapshot.Failed {
 		warning = refreshWarning
 	}
 
 	resp := map[string]interface{}{
-		"items":      items,
-		"count":      len(items),
-		"catalog_id": catalogID,
-		"loaded_at":  loadedAt,
-		"stale":      snapshot.Stale,
-		"warning":    warning,
+		"items":               items,
+		"count":               len(items),
+		"catalog_id":          catalogID,
+		"loaded_at":           loadedAt,
+		"stale":               snapshot.Stale,
+		"warning":             warning,
+		"retry_after_seconds": retrySeconds,
 	}
 
 	if r.Context().Err() != nil {
@@ -297,34 +276,9 @@ func (s *Server) handleCatalog(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) catalogConfigStatus() ([]config.RuleProviderEntry, map[string]bool, map[string]bool, error) {
-	// Keep the lock only while reloading and collecting config-derived status.
-	s.txMu.Lock()
-	defer s.txMu.Unlock()
-	if s.editor == nil {
-		return nil, nil, nil, nil
-	}
-	if err := s.editor.ReloadFromDisk(); err != nil {
+	snap, err := s.readSnapshot()
+	if err != nil {
 		return nil, nil, nil, err
 	}
-	active := make(map[string]bool)
-	quic := make(map[string]bool)
-	for _, name := range s.editor.GetRuleSetNames() {
-		active[name] = true
-		quic[name] = s.editor.HasQuicRule(name)
-	}
-	return s.editor.GetRuleProviders(), active, quic, nil
-}
-
-func checkDiskCandidate(cand string, diskFiles map[string]int64, repoSize int) (found bool, diskSize int64, hasDiff bool) {
-	if cand == "" || cand == ".mrs" {
-		return false, 0, false
-	}
-	cand = strings.ToLower(cand)
-	if !strings.HasSuffix(cand, ".mrs") && !strings.Contains(cand, ".") {
-		cand += ".mrs"
-	}
-	if sz, ok := diskFiles[cand]; ok {
-		return true, sz, repoSize > 0 && sz != int64(repoSize)
-	}
-	return false, 0, false
+	return snap.providers, snap.activeSet, snap.quic, nil
 }

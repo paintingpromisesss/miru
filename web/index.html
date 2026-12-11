@@ -87,6 +87,34 @@ tailwind.config = {
   button:disabled { opacity:.5; cursor:not-allowed; }
   button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-visible { outline:2px solid #a1a1aa; outline-offset:2px; }
   @media (max-width:720px) { .app-nav { gap:4px; } .tab-btn { padding:8px 10px; font-size:12px; } .page-heading h1 { font-size:21px; } .miru-summary { gap:8px 14px; } }
+  /* Wrap the page's controls; only data tables should need a horizontal swipe. */
+  .app-shell, main, #settings-sub-content, .page-tools, .page-tools > *, .page-heading > *, #modal-container > * { min-width:0; max-width:100%; }
+  .app-shell { max-width:min(100%,1500px); }
+  .miru-scroll { max-width:100%; overscroll-behavior-x:contain; }
+  .miru-scroll:has(#menu-filter-cat:not(.hidden), #menu-filter-beh:not(.hidden)) { min-height:min(18rem,75vh); }
+  .page-heading, #modal-container, .miru-summary, footer, #local-stale { overflow-wrap:anywhere; }
+  #local-stale { align-items:center; gap:12px; padding:8px 0; color:#fde68a; }
+  #local-stale:not([hidden]) { display:flex; flex-wrap:wrap; }
+  footer { gap:8px; flex-wrap:wrap; }
+  body.miru-dialog-open { overflow:hidden; }
+  #modal-container > * { max-height:90vh; max-height:90dvh; overflow:auto; overscroll-behavior:contain; }
+  /* Secondary labels are text, not disabled decoration. */
+  .text-zinc-500, .text-zinc-600 { color:#b4b4bd; }
+  input::placeholder, textarea::placeholder { color:#a1a1aa !important; opacity:1; }
+  @media (max-width:640px), (pointer:coarse) {
+    button, main table button, select, summary, #modal-container button, #modal-container select, .tab-btn, .miru-button, input:not([type=checkbox]):not([type=radio]) { min-height:44px; min-width:44px; }
+    .page-tools, .miru-summary { width:100%; }
+    .page-tools input, .page-tools select, #modal-container input, #modal-container select { max-width:100%; }
+    #modal-container { padding:8px; }
+    #modal-container > * { padding:12px; }
+    #modal-container .grid { grid-template-columns:minmax(0,1fr); }
+    #modal-container .flex:not(.flex-col) { flex-wrap:wrap; }
+    #modal-container h3 { overflow-wrap:anywhere; }
+    #cat-pagination > * { max-width:100%; flex-wrap:wrap; }
+  }
+  @media (prefers-reduced-motion:reduce) {
+    *, *::before, *::after { animation:none !important; transition:none !important; scroll-behavior:auto !important; }
+  }
 </style>
 </head>
 <body class="min-h-screen flex flex-col font-sans selection:bg-zinc-800 selection:text-zinc-50">
@@ -97,14 +125,15 @@ tailwind.config = {
       <div class="w-8 h-8 rounded-md bg-zinc-100 text-zinc-950 flex items-center justify-center font-bold text-sm">M</div>
       <span class="font-semibold text-base tracking-tight text-zinc-100">Miru</span>
       <span id="miru-mode" class="text-xs text-zinc-400 border border-zinc-800 rounded px-2 py-1"></span>
-      <div id="card-mihomo-status" class="flex items-center gap-2 px-2.5 py-1 rounded-full bg-zinc-900 border border-zinc-800 text-xs cursor-pointer" title="Check core status">
+      <button type="button" id="card-mihomo-status" class="flex items-center gap-2 px-2.5 py-1 rounded-full bg-zinc-900 border border-zinc-800 text-xs cursor-pointer" title="Check core status">
         <span id="stat-mihomo-dot" class="w-2 h-2 rounded-full bg-zinc-500"></span>
         <span id="stat-mihomo-status" class="text-xs font-medium text-zinc-300">Checking...</span>
         <span id="stat-mihomo-version" class="overflow-hidden whitespace-nowrap text-[10px] font-mono text-zinc-400"></span>
         <svg id="stat-mihomo-ping-icon" class="w-3 h-3 text-zinc-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"/></svg>
-      </div>
+      </button>
     </div>
     <div class="flex items-center gap-2 flex-wrap">
+      <span id="apply-evidence" class="miru-muted text-xs" role="status" aria-live="polite"></span>
       <span id="apply-indicator" role="status" aria-live="polite"></span>
       <button id="btn-reload-mihomo" class="miru-button flex items-center gap-2">
         <svg id="reload-icon" class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"/></svg>
@@ -113,6 +142,12 @@ tailwind.config = {
     </div>
   </div>
 </header>
+<details id="apply-diagnostics" class="app-shell px-4 sm:px-6 py-2 text-sm" style="overflow-wrap:anywhere">
+  <summary>Apply details</summary>
+  <div id="diagnostic-overview" role="status" aria-live="polite"></div>
+  <div id="diagnostic-meta" class="miru-muted"></div>
+  <ol id="diagnostic-stages" aria-label="Operation stages"></ol>
+</details>
 
 <div class="app-shell px-4 sm:px-6 flex-1">
   <nav class="app-nav" aria-label="Main navigation">
@@ -121,6 +156,7 @@ tailwind.config = {
     <button data-tab="groups" class="tab-btn">Proxy groups <span id="nav-groups-count" class="nav-count"></span></button>
     <button data-tab="advanced" class="tab-btn">Advanced</button>
   </nav>
+  <div id="local-stale" role="status" hidden><span id="local-stale-message"></span><button id="retry-local-read" class="miru-button">Retry read</button></div>
   <main id="tab-content" class="w-full py-5"></main>
 </div>
 
@@ -129,25 +165,104 @@ tailwind.config = {
   <a href="https://github.com/paintingpromisesss/miru" target="_blank" rel="noopener" class="hover:text-zinc-300 transition-colors">GitHub Repository</a>
 </footer>
 
-<div id="toast-container" class="fixed top-4 left-1/2 -translate-x-1/2 z-50 flex flex-col items-center gap-2 max-w-sm w-full pointer-events-none px-4"></div>
+<div id="toast-container" role="status" aria-live="polite" aria-relevant="additions" class="fixed top-4 left-1/2 -translate-x-1/2 z-50 flex flex-col items-center gap-2 max-w-sm w-full pointer-events-none px-4"></div>
 <div id="modal-container" class="fixed inset-0 z-40 bg-black/80 backdrop-blur-sm hidden items-center justify-center p-4"></div>
 
 <script>
+const revisionPaths = new Set(['/api/inline-rulesets', '/api/rules', '/api/proxy-groups', '/api/proxy-providers', '/api/raw-rules', '/api/raw-rules/move', '/api/domains', '/api/quic/global']);
+function beginConfigModal() {
+  const modal = document.getElementById('modal-container');
+  modal.dataset.configRevision = state.local?.revision || '';
+  return modal;
+}
+const diagnosticPanel = document.getElementById('apply-diagnostics');
+let diagnosticID = '', diagnosticGeneration = 0, diagnosticAction = 0, diagnosticTimer, awaitingOperationID = false;
+function beginDiagnosticAction() { diagnosticID=''; awaitingOperationID=true; scheduleDiagnosticRead(); return ++diagnosticAction; }
+function finishDiagnosticAction(token,response) { if (!token || token !== diagnosticAction) return; diagnosticID=response?.headers.get('X-Miru-Operation') || ''; awaitingOperationID=false; scheduleDiagnosticRead(); }
+function diagnosticLabel(code) { return String(code || 'unknown').replaceAll('_', ' '); }
+function scheduleDiagnosticRead() {
+  clearTimeout(diagnosticTimer);
+  const generation = ++diagnosticGeneration;
+  if (!diagnosticPanel.open || document.hidden) return;
+  const target = diagnosticID || 'latest';
+  const info = document.getElementById('diagnostic-overview'), meta = document.getElementById('diagnostic-meta'), list = document.getElementById('diagnostic-stages');
+  const valid = () => generation === diagnosticGeneration && diagnosticPanel.open && !document.hidden;
+  (async () => {
+    try {
+      const r = await fetch('/api/operations/' + encodeURIComponent(target), {cache:'no-store',signal:AbortSignal.timeout(6000)});
+      if (!r.ok) throw new Error();
+      const { operation: op } = await r.json();
+      if (!valid()) return;
+      if (!op || (awaitingOperationID && op.status !== 'running')) {
+        info.textContent = awaitingOperationID ? 'Waiting for the operation…' : 'No operation recorded since Miru started.';
+        meta.textContent = ''; list.replaceChildren();
+      } else {
+        const first = op.first_failure;
+        info.textContent = 'Operation ' + op.id + ': ' + diagnosticLabel(op.status) + (first ? '. First failure: ' + diagnosticLabel(first.stage) + ' (' + diagnosticLabel(first.code) + ').' : '.');
+        meta.textContent = [diagnosticLabel(op.method) + ' (' + diagnosticLabel(op.reason) + ')', 'stage: ' + diagnosticLabel(op.stage), 'elapsed: ' + op.elapsed_ms + ' ms', 'providers: ' + diagnosticLabel(op.providers), 'fallback: ' + diagnosticLabel(op.fallback), 'rollback: ' + diagnosticLabel(op.rollback), op.recovery_providers ? 'recovery providers: ' + diagnosticLabel(op.recovery_providers) : '', op.revision ? 'revision: ' + op.revision : ''].filter(Boolean).join(' · ');
+        list.replaceChildren(...(op.events || []).filter(e => e.event === 'stage_end' || e.event === 'failure' || e.event === 'fallback' || e.event === 'rollback').map(e => {
+          const li=document.createElement('li');
+          li.textContent = e.event === 'stage_end' ? diagnosticLabel(e.stage) + ': ' + e.duration_ms + ' ms' : diagnosticLabel(e.event) + ': ' + diagnosticLabel(e.value);
+          return li;
+        }));
+      }
+      if (valid() && (awaitingOperationID || op?.status === 'running')) diagnosticTimer = setTimeout(scheduleDiagnosticRead,1000);
+    } catch {
+      if (valid()) { info.textContent='Operation details unavailable or expired.';meta.textContent='';list.replaceChildren(); }
+    }
+  })();
+}
+diagnosticPanel.addEventListener('toggle',scheduleDiagnosticRead);
+document.addEventListener('visibilitychange',scheduleDiagnosticRead);
+function isTrackedOperation(url, configMutation) { return configMutation || url === '/api/reload' || url === '/api/providers/refresh'; }
+function showApplyEvidence(response) {
+  if (response.headers.get('X-Miru-Saved') !== 'yes') return;
+  const core = response.headers.get('X-Miru-Core') === 'confirmed' ? 'Core confirmed' : 'Core unconfirmed';
+  const providers = {ready:'Providers ready', 'not-needed':'No providers affected', unconfirmed:'Providers unconfirmed', 'not-checked':'Providers not checked'}[response.headers.get('X-Miru-Providers')];
+  // Describes this operation (including a candidate subsequently rolled back), never a liveness poll.
+  document.getElementById('apply-evidence').textContent = ['Candidate saved', core, providers].filter(Boolean).join(' · ');
+}
 async function checkedFetch(url, options) {
-  const mutation=options?.method && options.method!=='GET';
-  const indicator=document.getElementById('apply-indicator');
-  if(mutation && document.body.dataset.applying==='true') throw new Error('Configuration is already being applied');
-  if(mutation){document.body.dataset.applying='true';indicator.textContent='Applying configuration…';}
+  const { configRevision, expectedRule, ...request } = options || {};
+  const mutation = request.method && request.method !== 'GET';
+  const configMutation = mutation && revisionPaths.has(url.split('?')[0]);
+  const origin = configMutation ? viewScope() : null;
+  const indicator = document.getElementById('apply-indicator');
+  const modal = document.getElementById('modal-container');
+  if (mutation && document.body.dataset.applying === 'true') throw new Error('Configuration is already being applied');
+  if (configMutation) {
+    const headers = new Headers(request.headers);
+    const modalRevision = !modal.classList.contains('hidden') ? modal.dataset.configRevision : undefined;
+    const revision = configRevision ?? modalRevision ?? state.local?.revision;
+    if (revision) headers.set('If-Match', revision);
+    if (expectedRule !== undefined) headers.set('X-Miru-Expected-Rule', encodeURIComponent(expectedRule));
+    request.headers = headers;
+  }
+  const diagnosticToken=isTrackedOperation(url,configMutation) ? beginDiagnosticAction() : 0;
+  if(diagnosticToken) document.getElementById('apply-evidence').textContent='';
+  if (mutation) { document.body.dataset.applying = 'true'; indicator.textContent = 'Applying configuration…'; }
   try {
-    const r=await fetch(url,{cache:'no-store',...options});
-    if(!r.ok){
-      const data=await r.json().catch(()=>({}));
-      const err=new Error(data.error||`HTTP ${r.status}`);
-      err.status=r.status;
+    const r = await fetch(url, {cache:'no-store', ...request});
+    if(diagnosticToken){finishDiagnosticAction(diagnosticToken,r);showApplyEvidence(r);}
+    if (!r.ok) {
+      const data = await r.json().catch(() => ({}));
+      const conflict = configMutation && (r.status === 428 || (r.status === 409 && r.headers.get('X-Miru-Conflict') === 'revision'));
+      if (conflict) {
+        if (origin.dialog && activeDialog()===origin.dialog) {
+          modalCloser(modal)();
+          delete modal.dataset.configRevision;
+        }
+        if (await fetchLocal({conflict:true})) {
+          if (ownsView(origin)) render();
+          else showLocalNotice('Configuration changed. Updated data is available; refresh this view when ready.');
+        }
+      }
+      const err = new Error(conflict ? 'Configuration changed. Review the current rules and repeat your edit.' : data.error || `HTTP ${r.status}`);
+      err.status = r.status;
       throw err;
     }
     return r;
-  }finally{if(mutation){delete document.body.dataset.applying;indicator.textContent='';}}
+  } finally { if (mutation) { delete document.body.dataset.applying; indicator.textContent = ''; if(awaitingOperationID)finishDiagnosticAction(diagnosticToken,null); } }
 }
 const API = {
   getLocal: () => checkedFetch('/api/local').then(r => r.json()),
@@ -158,8 +273,8 @@ const API = {
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify(data)
   }),
-  editRule: (data) => checkedFetch('/api/rules', {
-    method: 'PUT',
+  editRule: (data, expectedRule) => checkedFetch('/api/rules', {
+    method: 'PUT', expectedRule,
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify(data)
   }),
@@ -197,16 +312,16 @@ const API = {
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({ rule, index })
   }),
-  editRawRule: (index, rule) => checkedFetch('/api/raw-rules', {
-    method: 'PUT',
+  editRawRule: (index, rule, expectedRule) => checkedFetch('/api/raw-rules', {
+    method: 'PUT', expectedRule,
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({ index, rule })
   }),
-  deleteRawRule: (index) => checkedFetch(`/api/raw-rules?index=${index}`, {
-    method: 'DELETE'
+  deleteRawRule: (index, expectedRule) => checkedFetch(`/api/raw-rules?index=${index}`, {
+    method: 'DELETE', expectedRule
   }),
-  moveRawRule: (from, to) => checkedFetch('/api/raw-rules/move', {
-    method: 'POST',
+  moveRawRule: (from, to, expectedRule, configRevision) => checkedFetch('/api/raw-rules/move', {
+    method: 'POST', expectedRule, configRevision,
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({ from, to })
   }),
@@ -217,23 +332,21 @@ const API = {
   }).then(r => r.json()),
   reloadMihomo: () => checkedFetch('/api/reload', { method: 'POST' }).then(r => r.json()),
   getMihomoStatus: () => checkedFetch('/api/mihomo/status').then(r => r.json()),
-  previewRule: (selector) => {
-    const body = selector && selector.catalog
-      ? { catalog: selector.catalog, item: selector.item }
-      : { provider: selector && selector.provider };
+  previewRule: (selector, options = {}, signal) => {
+    const source = selector.catalog
+      ? { catalog: selector.catalog, item: selector.item } : { provider: selector.provider };
     return fetch('/api/rules/preview', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify(body)
-    }).then(async r => {
-      const data = await r.json().catch(() => ({}));
-      if (!r.ok) {
-        const err = new Error(data.error || `HTTP ${r.status}`);
-        err.status = r.status;
-        throw err;
-      }
-      return data;
-    });
+      method: 'POST', headers: {'Content-Type': 'application/json'}, signal,
+      body: JSON.stringify({...source, ...options})
+    }).then(previewResponse).then(r => r.json());
+  },
+  exportRule: (selector, version, signal) => {
+    const source = selector.catalog
+      ? { catalog: selector.catalog, item: selector.item } : { provider: selector.provider };
+    return fetch('/api/rules/preview/export', {
+      method: 'POST', headers: {'Content-Type': 'application/json'}, signal,
+      body: JSON.stringify({...source, version})
+    }).then(previewResponse);
   }
 };
 
@@ -245,6 +358,7 @@ let state = {
   catalogSource: 'default',
   catalogID: 'default',
   catalogRequest: 0,
+  localRequest:0, statusRequest:0, viewGeneration:0, localStale:false,
   installedSearch: '',
   installedFilter: 'all',
   groupSearch: '',
@@ -260,6 +374,8 @@ let state = {
   catalogSyncError: null,
   catalogLoadedAt: '',
   catalogWarning: '',
+  catalogStale: false,
+  catalogRetrySeconds: 0,
   searchQuery: '',
   categoryFilter: 'all',
   selectedCategories: new Set(),
@@ -308,15 +424,121 @@ function formatBytes(bytes) {
   return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i];
 }
 
+// A view can be replaced while its requests or delayed callbacks are still running.
+function viewScope() { return {generation:state.viewGeneration, dialog:activeDialog()}; }
+function activeDialog() {
+  const layer=document.getElementById('modal-container');
+  return layer && !layer.classList.contains('hidden') ? layer.firstElementChild : null;
+}
+function ownsView(scope) {
+  const dialog=activeDialog();
+  return scope.generation===state.viewGeneration && (!dialog || dialog===scope.dialog);
+}
+function modalCloser(layer) {
+  const dialog=layer.firstElementChild;
+  const close=()=>{
+    if (layer.firstElementChild!==dialog) return;
+    layer.classList.add('hidden'); layer.classList.remove('flex'); layer.replaceChildren();
+  };
+  close.scope={generation:state.viewGeneration,dialog};
+  return close;
+}
+function focusKey(el) {
+  if (!el) return '';
+  if (el.id) return '#'+CSS.escape(el.id);
+  const attr=[...el.attributes].find(a=>a.name.startsWith('data-'));
+  return attr?'['+attr.name+'="'+CSS.escape(attr.value)+'"]':'';
+}
+function preservePosition(root,update) {
+  const active=document.activeElement, key=root.contains(active)?focusKey(active):'';
+  const range=key && typeof active.selectionStart==='number' ? [active.selectionStart,active.selectionEnd,active.selectionDirection] : null;
+  const scrolls=()=>[...root.querySelectorAll('.miru-scroll, [data-keep-scroll]')];
+  const offsets=scrolls().map(el=>[el.scrollLeft,el.scrollTop]);
+  const x=window.scrollX,y=window.scrollY;
+  update();
+  const next=key && root.querySelector(key);
+  if (next && !active.isConnected) {
+    next.focus({preventScroll:true});
+    if (range && typeof next.setSelectionRange==='function') next.setSelectionRange(...range);
+  }
+  scrolls().forEach((el,i)=>{if(offsets[i]) {el.scrollLeft=offsets[i][0];el.scrollTop=offsets[i][1];}});
+  if(window.scrollX!==x || window.scrollY!==y) window.scrollTo(x,y);
+}
+function installDialogKeyboard() {
+  const layer=document.getElementById('modal-container');
+  const controls='button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), a[href], [tabindex]:not([tabindex="-1"])';
+  let current=null, launcher=null, lastOutside=null, owner=0;
+  const visible=d=>[...d.querySelectorAll(controls)].filter(e=>e.tabIndex>=0 && e.getClientRects().length && getComputedStyle(e).visibility!=='hidden');
+  const siblings=[...document.body.children].filter(e=>e!==layer && e.id!=='toast-container' && !['SCRIPT','STYLE'].includes(e.tagName));
+  const disabled=new Map();
+  document.addEventListener('focusin',e=>{
+    if(!current && !layer.contains(e.target)) lastOutside=e.target;
+    if(current && activeDialog()===current && !current.contains(e.target)) (visible(current)[0]||current).focus({preventScroll:true});
+  });
+  function sync() {
+    const next=activeDialog(); if(next===current) return;
+    if(next) {
+      if(!current){
+        const candidate=document.activeElement;
+        launcher=candidate && candidate!==document.body && !layer.contains(candidate)?candidate:lastOutside;
+        owner=state.viewGeneration;
+        siblings.forEach(el=>{disabled.set(el,el.inert);el.inert=true;});
+        document.body.classList.add('miru-dialog-open');
+      }
+      current=next;current.tabIndex=-1;current.setAttribute('role','dialog');current.setAttribute('aria-modal','true');
+      const heading=current.querySelector('h1,h2,h3,h4');
+      if(heading){if(!heading.id)heading.id='miru-dialog-title';current.setAttribute('aria-labelledby',heading.id);}
+      else if(!current.hasAttribute('aria-label')) current.setAttribute('aria-label','Miru dialog');
+      for(const b of current.querySelectorAll('button')) if(b.textContent.trim()==='×'&&!b.getAttribute('aria-label'))b.setAttribute('aria-label','Close dialog');
+      if(!current.contains(document.activeElement)) (visible(current)[0]||current).focus({preventScroll:true});
+    } else if(current) {
+      current=null;document.body.classList.remove('miru-dialog-open');
+      disabled.forEach((value,el)=>{el.inert=value;});disabled.clear();
+      const target=owner===state.viewGeneration && (launcher?.isConnected ? launcher : focusKey(launcher) && document.querySelector(focusKey(launcher)));
+      (target || document.querySelector('[aria-current="page"]'))?.focus({preventScroll:true});launcher=null;
+    }
+  }
+  // Preview and future forms may use replaceChildren; observe only this overlay, not the document.
+  new MutationObserver(sync).observe(layer,{childList:true,attributes:true,attributeFilter:['class']});
+  document.addEventListener('keydown',e=>{
+    const d=activeDialog();if(!d)return;
+    if(e.key==='Escape'){e.preventDefault();e.stopPropagation();layer.onclick?.(e);return;}
+    if(e.key!=='Tab')return;
+    const items=visible(d),first=items[0]||d,last=items.at(-1)||d,at=document.activeElement;
+    if(!items.length||!items.includes(at)||(e.shiftKey?at===first:at===last)){
+      e.preventDefault();(e.shiftKey?last:first).focus({preventScroll:true});
+    }
+  },true);
+}
+function showLocalNotice(message) {
+  const bar=document.getElementById('local-stale');
+  document.getElementById('local-stale-message').textContent=message;
+  bar.hidden=!message;
+}
+async function refreshAfterWrite(scope=viewScope(), catalog=false) {
+  if(!await fetchLocal({afterWrite:true})) return;
+  if(!ownsView(scope)) {showLocalNotice('Saved. Updated data is available; refresh this view when ready.');return;}
+  if(catalog && state.currentTab==='catalog') await fetchCatalog(false);
+  else render();
+}
+
 function setTab(tab) {
+  state.viewGeneration++; state.catalogRequest++; state.catalogLoading=false;
+  if(activeDialog()) document.getElementById('modal-container').onclick?.();
+  if(!state.localStale) showLocalNotice('');
+  const wasCatalog = state.currentTab === 'catalog';
   state.nav = tab;
   state.currentTab = tab === 'lists' && state.listView === 'catalog' ? 'catalog' : 'settings';
+  if (wasCatalog && state.currentTab !== 'catalog') {
+    ++state.catalogRequest; // ignore work from the view that was just closed
+    state.catalogLoading = false;
+  }
   state.settingsSubTab = ({routes:'rules', lists:'directives', groups:'groups', advanced:'providers'})[tab] || 'rules';
   document.querySelectorAll('.tab-btn').forEach(btn => {
     if (btn.dataset.tab === tab) btn.setAttribute('aria-current','page');
     else btn.removeAttribute('aria-current');
   });
-  render();
+  render(false);
   if (state.currentTab === 'catalog') fetchCatalog(false);
 }
 function openCatalog() {
@@ -327,15 +549,24 @@ document.querySelectorAll('.tab-btn').forEach(btn => {
   btn.addEventListener('click', () => setTab(btn.dataset.tab));
 });
 
-async function fetchLocal() {
+async function fetchLocal({afterWrite=false,conflict=false}={}) {
+  const request=++state.localRequest;
   try {
     const data = await API.getLocal();
+    if(request!==state.localRequest) return false;
+    state.localStale=false;showLocalNotice('');
     state.local = data;
     document.getElementById("miru-mode").textContent = data.mode === "nikki" ? "Nikki" : "Standalone";
     document.getElementById("reload-label").textContent = data.mode === "nikki" ? "Restart Nikki" : "Reload Mihomo";
     updateStats();
+    return true;
   } catch (err) {
-    showToast('Failed to load local config: ' + err.message, 'error');
+    if(request!==state.localRequest) return false;
+    if(afterWrite) state.localStale='Saved. Local data is stale: the configuration could not be reread.';
+    if(conflict) state.localStale='Configuration changed. Local data is stale: the configuration could not be reread.';
+    if(state.localStale) showLocalNotice(state.localStale);
+    else showToast('Failed to load local config: ' + err.message, 'error');
+    return false;
   }
 }
 
@@ -424,7 +655,10 @@ function updateCatalogSyncStatusUI() {
   }
 }
 
+function refreshAfterRuleEdit(scope) { return refreshAfterWrite(scope,true); }
+
 async function fetchCatalog(refresh = false) {
+  if (state.currentTab !== 'catalog') return;
   const request=++state.catalogRequest;
   state.catalogLoading = true;
   state.catalogSyncError = null;
@@ -446,6 +680,8 @@ async function fetchCatalog(refresh = false) {
     state.catalogID = res.catalog_id || state.catalogSource;
     state.catalogLoadedAt = res.loaded_at || '';
     state.catalogWarning = res.warning || '';
+    state.catalogStale = !!res.stale;
+    state.catalogRetrySeconds = Number(res.retry_after_seconds || 0);
     state.catalogSyncError = null;
   } catch (err) {
     if(request!==state.catalogRequest)return;
@@ -461,8 +697,6 @@ async function fetchCatalog(refresh = false) {
       updateFilterCounts();
       updateCatalogHeaderFilters();
       updateCatalogTable();
-    } else {
-      render();
     }
   }
 }
@@ -486,6 +720,7 @@ function updateGlobalQuicUI() {
 }
 
 async function pingMihomoStatus() {
+  const request=++state.statusRequest;
   const icon = document.getElementById('stat-mihomo-ping-icon');
   const dot = document.getElementById('stat-mihomo-dot');
   if (icon) icon.classList.add('spin');
@@ -493,11 +728,11 @@ async function pingMihomoStatus() {
 
   try {
     const status = await API.getMihomoStatus();
-    renderMihomoStatus(status);
+    if(request===state.statusRequest)renderMihomoStatus(status);
   } catch (err) {
-    renderMihomoStatus({ alive: false, error: 'Unreachable' });
+    if(request===state.statusRequest)renderMihomoStatus({ alive: false, error: 'Unreachable' });
   } finally {
-    if (icon) icon.classList.remove('spin');
+    if (icon && request===state.statusRequest) icon.classList.remove('spin');
   }
 }
 
@@ -557,14 +792,23 @@ function pageHeading(title,description,tools='') {
 function listSwitcher() {
   return `<div class="page-tools mb-4"><button class="miru-button ${state.listView==='installed'?'miru-primary':''}" data-list-view="installed">Installed</button><button class="miru-button ${state.listView==='catalog'?'miru-primary':''}" data-list-view="catalog">Browse catalog</button></div>`;
 }
+function availableRouteTargets(view) {
+  return [...new Set(view.routing_targets ?? view.proxy_groups ?? ['DIRECT'])].filter(v => typeof v === 'string' && v.trim());
+}
+function preferredRouteTarget(view, targets) {
+  return ['VPN-NON-RU', ...(view.proxy_groups || [])].find(v => targets.includes(v)) || targets[0] || '';
+}
 function routeTargets(name) {
   return (state.local?.rules||[]).map(parseMihomoRule).filter(r=>r.type==='RULE-SET' && r.payload===name).map(r=>r.target).filter((v,i,a)=>a.indexOf(v)===i);
 }
-function render() {
+function render(preserve=true) {
+  if(preserve) preservePosition(document.getElementById('tab-content'),paintView); else paintView();
+}
+function paintView() {
   const content=document.getElementById('tab-content');
   if (!state.local) {
     content.innerHTML='<div class="miru-note py-12">Configuration not loaded. <button id="retry-local" class="miru-button">Retry</button></div>';
-    document.getElementById('retry-local').onclick=async()=>{await fetchLocal();render();};
+    document.getElementById('retry-local').onclick=async()=>{const scope=viewScope();if(await fetchLocal()&&ownsView(scope))render();};
     return;
   }
   const routeTools='<button id="route-browse" class="miru-button miru-primary">+ Add ruleset</button><button id="route-domains" class="miru-button">+ Custom domains</button>';
@@ -582,7 +826,7 @@ function render() {
   const domains=document.getElementById('route-domains');if(domains)domains.onclick=openDomainsModal;
   const custom=document.getElementById('list-custom');if(custom)custom.onclick=()=>openAddRuleModal(null);
   const source=document.getElementById('catalog-source');
-  if(source)source.onchange=()=>{state.catalogSource=source.value;state.selectedCategories.clear();state.selectedBehaviors.clear();state.page=1;state.catalog=[];state.catalogMap={};fetchCatalog(false);};
+  if(source)source.onchange=()=>{state.catalogSource=source.value;state.selectedCategories.clear();state.selectedBehaviors.clear();state.page=1;state.catalog=[];state.catalogMap={};state.catalogWarning='';state.catalogLoadedAt='';state.catalogStale=false;state.catalogRetrySeconds=0;fetchCatalog(false);};
   const quic=document.getElementById('btn-toggle-quic');if(quic)quic.onclick=toggleGlobalQUIC;
   updateGlobalQuicUI();
 }
@@ -595,30 +839,27 @@ function getFilteredCatalog() {
     if (activeOnly && !item.applied) return false;
     if (state.categoryFilter === "registered" && (!item.registered || item.applied)) return false;
     if (state.categoryFilter === "available" && item.registered) return false;
-    if (state.selectedCategories.size > 0 && !state.selectedCategories.has(item.category)) return false;
-    if (state.selectedBehaviors.size > 0 && !state.selectedBehaviors.has(item.behavior)) return false;
+    if (state.selectedCategories.size > 0 && !state.selectedCategories.has(catalogFacet(item.category))) return false;
+    if (state.selectedBehaviors.size > 0 && !state.selectedBehaviors.has(catalogFacet(item.behavior))) return false;
     if (q && !item.name.toLowerCase().includes(q) && !item.path.toLowerCase().includes(q)) return false;
     return true;
   });
 }
 
-function getCatalogCategories() {
-  const map = {};
-  for (let i = 0; i < state.catalog.length; i++) {
-    const c = state.catalog[i].category || 'other';
-    map[c] = (map[c] || 0) + 1;
-  }
-  return Object.keys(map).sort().map(k => ({ name: k, count: map[k] }));
+// Counts, selected keys and row labels use the same normalized source data.
+function catalogFacet(value) {
+  return String(value ?? '').trim() || 'Other';
 }
-
-function getCatalogBehaviors() {
-  const map = {};
-  for (let i = 0; i < state.catalog.length; i++) {
-    const b = state.catalog[i].behavior || 'other';
-    map[b] = (map[b] || 0) + 1;
+function catalogFacetCounts(key) {
+  const counts = new Map();
+  for (const item of state.catalog) {
+    const name = catalogFacet(item[key]);
+    counts.set(name, (counts.get(name) || 0) + 1);
   }
-  return Object.keys(map).sort().map(k => ({ name: k, count: map[k] }));
+  return [...counts.keys()].sort().map(name => ({name, count:counts.get(name)}));
 }
+function getCatalogCategories() { return catalogFacetCounts('category'); }
+function getCatalogBehaviors() { return catalogFacetCounts('behavior'); }
 
 function renderCategoryFilterHeader() {
   const cats = getCatalogCategories();
@@ -635,7 +876,7 @@ function renderCategoryFilterHeader() {
           <span>Categories (${cats.length})</span>
           ${hasFilter ? `<button type="button" id="btn-reset-cat" class="text-sky-400 hover:text-sky-300">Clear</button>` : ''}
         </div>
-        <div class="space-y-1 max-h-48 overflow-y-auto">
+        <div data-keep-scroll class="space-y-1 max-h-48 overflow-y-auto">
           ${cats.map(c => `
             <label class="flex items-center gap-2 px-1.5 py-1 rounded hover:bg-zinc-900 cursor-pointer text-xs text-zinc-300 select-none">
               <input type="checkbox" data-cat-choice="${escapeHtml(c.name)}" ${state.selectedCategories.has(c.name) ? 'checked' : ''} class="rounded bg-zinc-900 border-zinc-700 text-zinc-100">
@@ -664,7 +905,7 @@ function renderBehaviorFilterHeader() {
           <span>Behaviors (${behs.length})</span>
           ${hasFilter ? `<button type="button" id="btn-reset-beh" class="text-sky-400 hover:text-sky-300">Clear</button>` : ''}
         </div>
-        <div class="space-y-1 max-h-48 overflow-y-auto">
+        <div data-keep-scroll class="space-y-1 max-h-48 overflow-y-auto">
           ${behs.map(b => `
             <label class="flex items-center gap-2 px-1.5 py-1 rounded hover:bg-zinc-900 cursor-pointer text-xs text-zinc-300 select-none">
               <input type="checkbox" data-beh-choice="${escapeHtml(b.name)}" ${state.selectedBehaviors.has(b.name) ? 'checked' : ''} class="rounded bg-zinc-900 border-zinc-700 text-zinc-100">
@@ -707,7 +948,9 @@ function renderCatalogView() {
         </div>
       </div>
 
-      <div class="rounded-md border border-zinc-800 bg-zinc-900/30 overflow-visible w-full">
+      <p id="catalog-cache-notice" class="miru-note" role="status" hidden></p>
+
+      <div class="rounded-md border border-zinc-800 bg-zinc-900/30 miru-scroll w-full">
         <table class="w-full text-left border-collapse">
           <thead>
             <tr class="border-b border-zinc-800 bg-zinc-900/80 text-[11px] font-medium text-zinc-400">
@@ -733,6 +976,15 @@ function updateCatalogTable() {
   const pag = document.getElementById('cat-pagination');
   if (!tbody) return;
 
+  const notice = document.getElementById('catalog-cache-notice');
+  if (notice) {
+    const warning = state.catalogWarning || state.catalogSyncError || (state.catalogStale ? 'Cached catalog is out of date' : '');
+    const retry = state.catalogRetrySeconds > 0 ? ' Wait up to '+state.catalogRetrySeconds+' s before retrying.' : '';
+    notice.textContent = warning && state.catalogLoadedAt
+      ? warning+'. Showing cached data. Last successful refresh: '+state.catalogLoadedAt+'.'+retry
+      : '';
+    notice.hidden = !notice.textContent;
+  }
   if (state.catalogSyncError && state.catalog.length === 0 && !state.catalogLoading) {
     tbody.innerHTML=`<tr><td colspan="6" class="py-12 text-center text-zinc-400">Catalog unavailable: ${escapeHtml(state.catalogSyncError)}. Use the refresh button to retry.</td></tr>`;
     if(pag)pag.innerHTML="";return;
@@ -787,18 +1039,13 @@ function updateCatalogTable() {
                 <span class="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>Route saved${item.applied_name && item.applied_name.toLowerCase() !== item.name.toLowerCase() ? ` (${escapeHtml(item.applied_name)})` : ''}
               </span>
             ` : ''}
-            ${item.downloaded ? (
-              item.has_diff ? `
-                <span class="inline-flex items-center gap-1 text-[10px] font-medium text-amber-400 font-mono px-1.5 py-0.2 rounded bg-amber-500/10 border border-amber-500/20" title="Local file size (${formatBytes(item.disk_size)}) differs from repository (${formatBytes(item.size)})">
-                  <span class="w-1.5 h-1.5 rounded-full bg-amber-500"></span>Cached (diff)
-                </span>
-              ` : `
-                <span class="inline-flex items-center gap-1 text-[10px] font-medium text-emerald-400 font-mono px-1.5 py-0.2 rounded bg-emerald-500/10 border border-emerald-500/20" title="Downloaded (${formatBytes(item.disk_size || item.size)})">
-                  <span class="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>Cached
-                </span>
-              `
-            ) : ''}
-            ${item.registered && !item.applied ? `<span class="text-[10px] text-zinc-400">Installed · unused</span>` : ''}
+            ${item.registered && item.downloaded ? `
+              <span class="text-[10px] text-zinc-300 font-mono" title="Regular file at the provider’s configured path">Cached · ${formatBytes(item.disk_size)}</span>
+              ${item.comparison === 'different'
+                ? `<span class="text-[10px] text-amber-400" title="Cache and repository report different byte lengths">Size differs</span>`
+                : `<span class="text-[10px] text-zinc-400" title="No verified content or version match; equal sizes do not prove equality">Version unknown</span>`}
+            ` : ''}
+            ${item.registered ? `<span class="text-[10px] text-zinc-400">${item.applied?'Registered':'Installed · unused'}</span>` : ''}
             ${item.block_quic ? `
               <span class="inline-flex items-center text-[9px] font-mono px-1 py-0.2 rounded bg-amber-500/10 text-amber-400 border border-amber-500/20 font-medium">QUIC</span>
             ` : ''}
@@ -810,9 +1057,9 @@ function updateCatalogTable() {
             item.category === 'geosite'
               ? 'bg-sky-500/10 text-sky-400 border-sky-500/20'
               : 'bg-purple-500/10 text-purple-400 border-purple-500/20'
-          }">${escapeHtml(item.category)}</span>
+          }">${escapeHtml(catalogFacet(item.category))}</span>
         </td>
-        <td class="py-2.5 px-4 font-mono text-zinc-400">${escapeHtml(item.behavior)}</td>
+        <td class="py-2.5 px-4 font-mono text-zinc-400">${escapeHtml(catalogFacet(item.behavior))}</td>
         <td class="py-2.5 px-4">${item.applied ? routeTargets(item.applied_name || item.name).map(getTargetBadge).join(" ") || "Route saved" : `<span class="miru-muted">Not routed</span>`}</td>
         <td class="py-2.5 px-4 font-mono text-zinc-400">${item.size ? formatBytes(item.size) : (item.rule_count ? item.rule_count + " rules" : "—")}</td>
         <td class="py-2.5 px-4 text-right whitespace-nowrap">
@@ -913,6 +1160,7 @@ function bindCatalogEvents() {
     searchInput.addEventListener('input', (e) => {
       clearTimeout(searchTimer);
       searchTimer = setTimeout(() => {
+        if (!e.target.isConnected || activeDialog()) return;
         state.searchQuery = e.target.value;
         state.page = 1;
         updateCatalogTable();
@@ -976,11 +1224,16 @@ function bindCatalogEvents() {
 }
 
 function updateCatalogHeaderFilters() {
+  const root=document.getElementById('tab-content');
+  const open=['cat','beh'].filter(k=>document.getElementById('menu-filter-'+k)?.classList.contains('hidden')===false);
+  preservePosition(root,()=>{
   const thCat = document.getElementById('th-category');
   const thBeh = document.getElementById('th-behavior');
   if (thCat) thCat.innerHTML = renderCategoryFilterHeader();
   if (thBeh) thBeh.innerHTML = renderBehaviorFilterHeader();
   bindFilterDropdowns();
+    for(const k of open) document.getElementById('menu-filter-'+k)?.classList.remove('hidden');
+  });
 }
 
 function bindFilterDropdowns() {
@@ -1095,7 +1348,7 @@ function parseMihomoRule(rule) {
   }
 
   const parts = raw.split(',').map(s => s.trim());
-  const type = parts[0] || '';
+  const type = (parts[0] || '').toUpperCase();
   const payload = parts[1] || '';
   const target = parts[2] || '';
   const noResolve = parts.slice(3).some(p => p.toLowerCase() === 'no-resolve');
@@ -1213,6 +1466,17 @@ function renderSettingsView() {
   return `<div id="settings-sub-content" class="w-full">${content}</div>`;
 }
 
+function refreshSettingsTable() {
+  const box=document.getElementById('settings-sub-content');
+  if(!box || !state.local || activeDialog()) return;
+  // Bind after replacement so the old debounce cannot repaint a different view.
+  preservePosition(box,()=>{const sub=state.settingsSubTab;
+    if(sub==='groups'){box.innerHTML=renderSettingsProxyGroups(state.local);bindSettingsProxyGroupsEvents();}
+    if(sub==='providers'){box.innerHTML=renderGlobalQuicSummary()+renderSettingsProxyProviders(state.local);bindSettingsProxyProvidersEvents();}
+    if(sub==='rules'){box.innerHTML=renderSettingsRules(state.local);bindSettingsRulesEvents();}
+    if(sub==='directives'){box.innerHTML=renderSettingsDirectives(state.local);bindSettingsDirectivesEvents();}
+  });
+}
 function bindSettingsEvents() {
   document.querySelectorAll('[data-settings-sub]').forEach(btn => {
     btn.addEventListener('click', () => {
@@ -1256,7 +1520,7 @@ function renderSettingsProxyGroups(s) {
         </div>
 
         <div class="flex items-center gap-2 flex-wrap">
-          <div class="flex items-center gap-1 bg-zinc-900/60 p-0.5 rounded-md border border-zinc-800">
+          <div class="flex flex-wrap max-w-full items-center gap-1 bg-zinc-900/60 p-0.5 rounded-md border border-zinc-800">
             ${types.map(t => `
               <button data-group-type="${t}" class="h-7 px-2.5 text-xs font-medium rounded transition-colors ${tf === t ? 'bg-zinc-800 text-zinc-100 shadow-sm' : 'text-zinc-400 hover:text-zinc-200'}">
                 ${t === 'all' ? 'All' : t}
@@ -1316,9 +1580,10 @@ function renderSettingsProxyGroups(s) {
                       ${providers.map(u => `
                         <span class="inline-flex items-center text-[10px] font-mono px-1.5 py-0.2 rounded bg-purple-500/10 text-purple-300 border border-purple-500/20 font-medium">use: ${escapeHtml(u)}</span>
                       `).join('')}
+                      ${g.include_all ? `<span class="text-zinc-300">All proxies and providers</span>` : ""}
                       ${g.include_all_proxies ? `<span class="text-zinc-300">All subscription nodes</span>` : ""}
                       ${g.include_all_providers ? `<span class="text-zinc-300">All proxy providers</span>` : ""}
-                      ${proxies.length === 0 && providers.length === 0 && !g.include_all_proxies && !g.include_all_providers ? `<span class="text-zinc-500">None</span>` : ""}
+                      ${proxies.length === 0 && providers.length === 0 && !g.include_all && !g.include_all_proxies && !g.include_all_providers ? `<span class="text-zinc-500">None</span>` : ""}
                     </div>
                   </td>
                   <td class="py-2.5 px-4 font-mono text-zinc-400">
@@ -1354,15 +1619,9 @@ function bindSettingsProxyGroupsEvents() {
     let timer;
     searchInput.oninput = (e) => {
       clearTimeout(timer);
+      state.groupSearch = e.target.value;
       timer = setTimeout(() => {
-        state.groupSearch = e.target.value;
-        const cursor=e.target.selectionStart;
-        const subContent = document.getElementById('settings-sub-content');
-        if (subContent && state.local) {
-          subContent.innerHTML = renderSettingsProxyGroups(state.local);
-          bindSettingsProxyGroupsEvents();
-          const next=document.getElementById('input-group-search');if(next){next.focus();next.setSelectionRange(cursor,cursor);}
-        }
+        if(searchInput.isConnected && !activeDialog()) refreshSettingsTable();
       }, 70);
     };
   }
@@ -1370,11 +1629,7 @@ function bindSettingsProxyGroupsEvents() {
   document.querySelectorAll('[data-group-type]').forEach(btn => {
     btn.onclick = () => {
       state.groupTypeFilter = btn.dataset.groupType;
-      const subContent = document.getElementById('settings-sub-content');
-      if (subContent && state.local) {
-        subContent.innerHTML = renderSettingsProxyGroups(state.local);
-        bindSettingsProxyGroupsEvents();
-      }
+      refreshSettingsTable();
     };
   });
 
@@ -1389,6 +1644,57 @@ function bindSettingsProxyGroupsEvents() {
     btn.onclick = () => confirmDeleteProxyGroup(btn.dataset.deleteGroup);
   });
 }
+
+// A provider update is a controller operation, not a YAML edit or catalog
+// refresh. Keep results and pending actions scoped to one saved generation.
+const manualProviderUpdates = new Map();
+function manualProviderKey(kind, name) { return JSON.stringify([kind, name]); }
+function manualProviderControl(kind, p) {
+  if (p.type !== 'http' || p.refreshable !== true) return '';
+  const row = manualProviderUpdates.get(manualProviderKey(kind,p.name));
+  const result = row && row.revision === state.local?.revision ? row : null;
+  return `<span class="inline-flex flex-col items-end align-middle">
+    <button type="button" class="miru-button" data-provider-update="${kind}" data-provider-name="${escapeHtml(p.name)}" ${result?.pending?'disabled aria-busy="true"':''}>${result?.pending?'Updating…':'Update provider'}</button>
+    <span role="status" class="text-xs whitespace-normal ${result?.failed?'text-amber-400':'text-zinc-300'}">${escapeHtml(result?.message || '')}</span>
+  </span>`;
+}
+function paintManualProvider(kind,name,result) {
+  // Update only the mounted matching row. If navigation or search replaced
+  // it, never rerender the previous panel or focus a new one.
+  if(result.revision !== state.local?.revision) return;
+  for(const b of document.querySelectorAll('[data-provider-update]')){
+    if(b.dataset.providerUpdate!==kind || b.dataset.providerName!==name)continue;
+    b.disabled=result.pending;b.setAttribute('aria-busy',String(result.pending));
+    b.textContent=result.pending?'Updating…':'Update provider';
+    const note=b.parentElement.querySelector('[role=status]');
+    note.textContent=result.message;note.classList.toggle('text-amber-400',!!result.failed);
+  }
+}
+document.addEventListener('click',async e=>{
+  const b=e.target.closest?.('[data-provider-update]');if(!b)return;
+  const kind=b.dataset.providerUpdate,name=b.dataset.providerName,revision=state.local?.revision;
+  const key=manualProviderKey(kind,name);
+  if(!revision||manualProviderUpdates.get(key)?.pending)return;
+  for(const [k,v] of manualProviderUpdates){if(!v.pending && v.revision!==revision) manualProviderUpdates.delete(k);}
+  const diagnosticToken=beginDiagnosticAction();
+  const result={revision,pending:true,failed:false,message:'Waiting for controller…'};
+  manualProviderUpdates.set(key,result);paintManualProvider(kind,name,result);
+  try{
+    const response=await fetch('/api/providers/refresh',{method:'POST',cache:'no-store',headers:{'Content-Type':'application/json','If-Match':revision},body:JSON.stringify({kind,name})});
+    finishDiagnosticAction(diagnosticToken,response);
+    const body=await response.json().catch(()=>({}));
+    if(!response.ok)throw new Error(body.error || 'Controller update failed (HTTP '+response.status+')');
+    if(body.kind!==kind||body.name!==name||!Number.isSafeInteger(body.count)||body.count<1||!body.updated_at){
+      throw new Error('Selected provider status could not be verified');
+    }
+    result.message='Controller reports '+body.count+(kind==='rules'?' rules':' proxies')+'. Last update: '+body.updated_at;
+  }catch(err){if(awaitingOperationID) finishDiagnosticAction(diagnosticToken,null);
+    result.failed=true;result.message=err.message || 'Provider update was not confirmed';
+  }finally{
+    result.pending=false;
+    paintManualProvider(kind,name,result);
+  }
+});
 
 function renderSettingsProxyProviders(s) {
   const q = (state.providerSearch || '').toLowerCase().trim();
@@ -1416,7 +1722,7 @@ function renderSettingsProxyProviders(s) {
         </div>
 
         <div class="flex items-center gap-2 flex-wrap">
-          <div class="flex items-center gap-1 bg-zinc-900/60 p-0.5 rounded-md border border-zinc-800">
+          <div class="flex flex-wrap max-w-full items-center gap-1 bg-zinc-900/60 p-0.5 rounded-md border border-zinc-800">
             ${types.map(t => `
               <button data-provider-type="${t}" class="h-7 px-2.5 text-xs font-medium rounded transition-colors ${tf === t ? 'bg-zinc-800 text-zinc-100 shadow-sm' : 'text-zinc-400 hover:text-zinc-200'}">
                 ${t === 'all' ? 'All' : t}
@@ -1492,6 +1798,7 @@ function renderSettingsProxyProviders(s) {
                     ${!p.filter && !p.exclude_filter && !p.exclude_type ? `<span class="text-zinc-600">-</span>` : ''}
                   </td>
                   <td class="py-2.5 px-4 text-right whitespace-nowrap">
+                    ${manualProviderControl('proxies',p)}
                     <button data-edit-provider="${escapeHtml(p.name)}" class="h-7 px-2.5 text-xs font-medium bg-zinc-800 hover:bg-zinc-700 text-zinc-200 rounded border border-zinc-700 transition-colors mr-1">Edit</button>
                     <button data-delete-provider="${escapeHtml(p.name)}" class="h-7 px-2.5 text-xs font-medium text-red-400 hover:text-red-300 hover:bg-red-500/10 rounded border border-red-500/20 transition-colors">Delete</button>
                   </td>
@@ -1511,15 +1818,9 @@ function bindSettingsProxyProvidersEvents() {
     let timer;
     searchInput.oninput = (e) => {
       clearTimeout(timer);
+      state.providerSearch = e.target.value;
       timer = setTimeout(() => {
-        state.providerSearch = e.target.value;
-        const cursor=e.target.selectionStart;
-        const subContent = document.getElementById('settings-sub-content');
-        if (subContent && state.local) {
-          subContent.innerHTML = renderGlobalQuicSummary()+renderSettingsProxyProviders(state.local);
-          bindSettingsProxyProvidersEvents();
-          const next=document.getElementById('input-provider-search');if(next){next.focus();next.setSelectionRange(cursor,cursor);}
-        }
+        if(searchInput.isConnected && !activeDialog()) refreshSettingsTable();
       }, 70);
     };
   }
@@ -1527,11 +1828,7 @@ function bindSettingsProxyProvidersEvents() {
   document.querySelectorAll('[data-provider-type]').forEach(btn => {
     btn.onclick = () => {
       state.providerTypeFilter = btn.dataset.providerType;
-      const subContent = document.getElementById('settings-sub-content');
-      if (subContent && state.local) {
-        subContent.innerHTML = renderGlobalQuicSummary()+renderSettingsProxyProviders(state.local);
-        bindSettingsProxyProvidersEvents();
-      }
+      refreshSettingsTable();
     };
   });
 
@@ -1556,15 +1853,16 @@ function renderSettingsRules(s) {
   const tf = (state.rulesTypeFilter || 'all').toUpperCase();
 
   const allRules = s.rules || [];
+  const positional = s.rules_positional !== false;
   const parsedRules = allRules.map((r, originalIdx) => {
     const parsed = parseMihomoRule(r);
     return { ...parsed, originalIdx };
-  });
+  }).filter(item => item.raw.trim());
 
+  const standardTypes = ['RULE-SET', 'DOMAIN', 'DOMAIN-SUFFIX', 'DOMAIN-KEYWORD', 'IP-CIDR', 'IP-CIDR6', 'GEOIP', 'GEOSITE', 'MATCH'];
   const filtered = parsedRules.filter(item => {
     if (tf !== 'ALL') {
       if (tf === 'OTHER') {
-        const standardTypes = ['RULE-SET', 'DOMAIN', 'DOMAIN-SUFFIX', 'DOMAIN-KEYWORD', 'IP-CIDR', 'IP-CIDR6', 'GEOIP', 'GEOSITE', 'MATCH'];
         if (standardTypes.includes(item.type.toUpperCase())) return false;
       } else if (item.type.toUpperCase() !== tf) {
         return false;
@@ -1580,10 +1878,11 @@ function renderSettingsRules(s) {
   });
 
   const fallback = parsedRules.find(r=>r.type==="MATCH");
-  const typeOptions = ['ALL', 'RULE-SET', 'DOMAIN', 'DOMAIN-SUFFIX', 'DOMAIN-KEYWORD', 'IP-CIDR', 'GEOIP', 'MATCH', 'OTHER'];
+  const typeOptions = ['ALL', ...standardTypes, 'OTHER'];
 
   return `
     <div class="space-y-4 w-full">
+      ${positional ? '' : '<p role="status" class="text-amber-400">Positional editing is unavailable until invalid rule rows are fixed in the YAML file.</p>'}
       <div class="miru-summary"><span><strong>${allRules.length}</strong> rules</span><span><strong>${new Set(parsedRules.filter(r=>r.type==="RULE-SET").map(r=>r.payload)).size}</strong> routes saved</span><span class="miru-muted">Unmatched traffic: ${fallback?getTargetBadge(fallback.target):"No explicit MATCH"}</span></div>
       <div class="flex flex-col sm:flex-row gap-3 items-stretch sm:items-center justify-between w-full">
         <div class="relative w-full sm:w-72">
@@ -1634,8 +1933,8 @@ function renderSettingsRules(s) {
                     <div class="flex items-center justify-center gap-1">
                       <span class="w-6 text-right font-semibold text-zinc-400">${idx + 1}</span>
                       <div class="flex flex-col">
-                        <button data-rule-up="${idx}" ${isFirst ? 'disabled class="opacity-20 cursor-not-allowed text-zinc-600"' : 'class="hover:text-zinc-200 text-zinc-500 transition-colors" title="Move rule up"'} >▲</button>
-                        <button data-rule-down="${idx}" ${isLast ? 'disabled class="opacity-20 cursor-not-allowed text-zinc-600"' : 'class="hover:text-zinc-200 text-zinc-500 transition-colors" title="Move rule down"'} >▼</button>
+                        <button data-rule-up="${idx}" ${!positional || isFirst ? 'disabled class="opacity-20 cursor-not-allowed text-zinc-600"' : 'class="hover:text-zinc-200 text-zinc-500 transition-colors" title="Move rule up"'} >▲</button>
+                        <button data-rule-down="${idx}" ${!positional || isLast ? 'disabled class="opacity-20 cursor-not-allowed text-zinc-600"' : 'class="hover:text-zinc-200 text-zinc-500 transition-colors" title="Move rule down"'} >▼</button>
                       </div>
                     </div>
                   </td>
@@ -1655,8 +1954,9 @@ function renderSettingsRules(s) {
                     ` : `<span class="text-zinc-600">-</span>`}
                   </td>
                   <td class="py-2.5 px-4 text-right whitespace-nowrap">
-                    <button data-edit-raw-rule="${idx}" class="h-7 px-2.5 text-xs font-medium bg-zinc-800 hover:bg-zinc-700 text-zinc-200 rounded border border-zinc-700 transition-colors mr-1">Edit</button>
-                    <button data-delete-raw-rule="${idx}" class="h-7 px-2.5 text-xs font-medium text-red-400 hover:text-red-300 hover:bg-red-500/10 rounded border border-red-500/20 transition-colors">Remove route</button>
+                    ${item.type === 'RULE-SET' ? `<button data-edit-route="${idx}" ${positional ? '' : 'disabled'} class="miru-button">Edit routing</button>` : ''}
+                    <button data-edit-raw-rule="${idx}" ${positional ? '' : 'disabled'} class="h-7 px-2.5 text-xs font-medium bg-zinc-800 hover:bg-zinc-700 text-zinc-200 rounded border border-zinc-700 transition-colors mr-1">${item.type === 'RULE-SET' ? 'Advanced edit' : 'Edit'}</button>
+                    <button data-delete-raw-rule="${idx}" ${positional ? '' : 'disabled'} class="h-7 px-2.5 text-xs font-medium text-red-400 hover:text-red-300 hover:bg-red-500/10 rounded border border-red-500/20 transition-colors">Remove route</button>
                   </td>
                 </tr>
               `;
@@ -1674,15 +1974,9 @@ function bindSettingsRulesEvents() {
     let timer;
     searchInput.oninput = (e) => {
       clearTimeout(timer);
+      state.rulesSearch = e.target.value;
       timer = setTimeout(() => {
-        state.rulesSearch = e.target.value;
-        const cursor=e.target.selectionStart;
-        const subContent = document.getElementById('settings-sub-content');
-        if (subContent && state.local) {
-          subContent.innerHTML = renderSettingsRules(state.local);
-          bindSettingsRulesEvents();
-          const next=document.getElementById('input-rules-search');if(next){next.focus();next.setSelectionRange(cursor,cursor);}
-        }
+        if(searchInput.isConnected && !activeDialog()) refreshSettingsTable();
       }, 70);
     };
   }
@@ -1691,25 +1985,22 @@ function bindSettingsRulesEvents() {
   if (typeSelect) {
     typeSelect.onchange = (e) => {
       state.rulesTypeFilter = e.target.value;
-      const subContent = document.getElementById('settings-sub-content');
-      if (subContent && state.local) {
-        subContent.innerHTML = renderSettingsRules(state.local);
-        bindSettingsRulesEvents();
-      }
+      refreshSettingsTable();
     };
   }
 
   const addBtn = document.getElementById('btn-add-raw-rule');
   if (addBtn) addBtn.onclick = () => openRawRuleModal(-1);
 
+  const routeView = state.local;
   document.querySelectorAll('[data-rule-up]').forEach(btn => {
     btn.onclick = async () => {
       const idx = parseInt(btn.dataset.ruleUp, 10);
       if (idx > 0) {
         try {
-          await API.moveRawRule(idx, idx - 1);
-          await fetchLocal();
-          render();
+          const scope=viewScope();
+          await API.moveRawRule(idx, idx - 1, routeView.rules[idx], routeView.revision);
+          await refreshAfterWrite(scope);
         } catch (err) {
           showToast(err.message, 'error');
         }
@@ -1723,9 +2014,9 @@ function bindSettingsRulesEvents() {
       const total = (state.local && state.local.rules) ? state.local.rules.length : 0;
       if (idx < total - 1) {
         try {
-          await API.moveRawRule(idx, idx + 1);
-          await fetchLocal();
-          render();
+          const scope=viewScope();
+          await API.moveRawRule(idx, idx + 1, routeView.rules[idx], routeView.revision);
+          await refreshAfterWrite(scope);
         } catch (err) {
           showToast(err.message, 'error');
         }
@@ -1734,6 +2025,10 @@ function bindSettingsRulesEvents() {
   });
 
   document.querySelectorAll('[data-route-preview]').forEach(btn=>btn.onclick=()=>openPreviewModal({provider:btn.dataset.routePreview}, btn.dataset.routePreview));
+  document.querySelectorAll('[data-edit-route]').forEach(btn => {
+    const index = Number(btn.dataset.editRoute);
+    btn.onclick = () => openEditRuleModal(parseMihomoRule(routeView.rules[index]).payload, index, routeView);
+  });
   document.querySelectorAll('[data-edit-raw-rule]').forEach(btn => {
     btn.onclick = () => openRawRuleModal(parseInt(btn.dataset.editRawRule, 10));
   });
@@ -1753,25 +2048,94 @@ function renderSettingsDirectives(s) {
   const providers=all.filter(p=>p.name.toLowerCase().includes(q) && (state.installedFilter==='all'||(state.installedFilter==='routed')===!!routeTargets(p.name).length));
   return `<div class="space-y-4">
     <div class="miru-summary"><span><strong>${all.length}</strong> installed</span><span><strong>${all.filter(p=>routeTargets(p.name).length).length}</strong> routes saved</span><span><strong>${all.filter(p=>!routeTargets(p.name).length).length}</strong> unused</span></div>
-    <div class="page-tools"><input id="installed-search" value="${escapeHtml(state.installedSearch)}" placeholder="Search installed rulesets…" class="h-9 px-3 bg-zinc-900 border rounded-md text-sm w-72"><select id="installed-filter" class="miru-button"><option value="all" ${state.installedFilter==='all'?'selected':''}>All installed</option><option value="routed" ${state.installedFilter==='routed'?'selected':''}>Route saved</option><option value="unused" ${state.installedFilter==='unused'?'selected':''}>Unused</option></select></div>
+    <div class="page-tools"><button id="new-inline-ruleset" class="miru-button miru-primary">New inline ruleset</button><input id="installed-search" value="${escapeHtml(state.installedSearch)}" placeholder="Search installed rulesets…" class="h-9 px-3 bg-zinc-900 border rounded-md text-sm w-72"><select id="installed-filter" class="miru-button"><option value="all" ${state.installedFilter==='all'?'selected':''}>All installed</option><option value="routed" ${state.installedFilter==='routed'?'selected':''}>Route saved</option><option value="unused" ${state.installedFilter==='unused'?'selected':''}>Unused</option></select></div>
     <div class="miru-scroll border rounded-lg"><table class="w-full text-left"><thead class="bg-zinc-900 text-zinc-400"><tr><th class="px-4 py-3">Ruleset</th><th class="px-4 py-3">Status / destination</th><th class="px-4 py-3">Format</th><th class="px-4 py-3">Cache</th><th class="px-4 py-3 text-right">Actions</th></tr></thead><tbody>
     ${providers.length?providers.map(p=>{
       const targets=routeTargets(p.name);
-      const path=(p.path||'').replace(/^\.\//,'').replace(/^(ruleset|rules)\//,'');
-      const file=(s.disk_files||[]).find(f=>f.name===path||f.name===p.path||(s.rules_dir&&p.path===s.rules_dir.replace(/\/$/,"")+"/"+f.name));
-      return `<tr><td class="px-4 py-3"><strong class="font-mono text-zinc-200">${escapeHtml(p.name)}</strong><div class="miru-note truncate max-w-sm" title="${p.url_configured?'Configured source (hidden)':escapeHtml(p.path||'')}">${p.url_configured?'URL configured (hidden)':escapeHtml(p.path||'')}</div></td><td class="px-4 py-3">${targets.length?targets.map(getTargetBadge).join(' '):'<span class="miru-muted">Not routed</span>'}</td><td class="px-4 py-3 text-zinc-400">${escapeHtml(p.behavior)} · ${escapeHtml(p.format)}</td><td class="px-4 py-3 text-zinc-400">${file?formatBytes(file.size):'Not cached'}</td><td class="px-4 py-3 text-right whitespace-nowrap"><button class="miru-button" data-preview-provider="${escapeHtml(p.name)}">View</button> <button class="miru-button" data-edit-rule="${escapeHtml(p.name)}">${targets.length?'Edit routing':'Route'}</button> <button class="miru-button miru-danger" data-delete-rule="${escapeHtml(p.name)}">Unregister</button></td></tr>`;
+      if (p.type==='inline') return renderInlineRow(p,targets);
+      const cache = p.type === 'file' ? (p.path && p.cache_exists ? 'Source file · '+formatBytes(p.cache_size) : 'Source file unavailable')
+        : (p.path && p.cache_exists ? 'Cached · '+formatBytes(p.cache_size) : 'Not cached');
+      return `<tr><td class="px-4 py-3"><strong class="font-mono text-zinc-200">${escapeHtml(p.name)}</strong><div class="miru-note truncate max-w-sm" title="${p.url_configured?'Configured source (hidden)':escapeHtml(p.path||'')}">${p.url_configured?'URL configured (hidden)':escapeHtml(p.path||'')}</div></td><td class="px-4 py-3">${targets.length?targets.map(getTargetBadge).join(' '):'<span class="miru-muted">Not routed</span>'}</td><td class="px-4 py-3 text-zinc-400">${escapeHtml(p.behavior)} · ${escapeHtml(p.format)}</td><td class="px-4 py-3 text-zinc-400">${cache}</td><td class="px-4 py-3 text-right whitespace-nowrap">${manualProviderControl('rules',p)} <button class="miru-button" data-preview-provider="${escapeHtml(p.name)}">View</button> <button class="miru-button" data-edit-rule="${escapeHtml(p.name)}">${targets.length?'Edit routing':'Route'}</button> <button class="miru-button miru-danger" data-delete-rule="${escapeHtml(p.name)}">Unregister</button></td></tr>`;
     }).join(''):'<tr><td colspan="5" class="px-4 py-12 text-center text-zinc-400">No matching installed rulesets. Browse the catalog to add one.</td></tr>'}
     </tbody></table></div>
     <details class="border rounded-lg p-4"><summary class="cursor-pointer text-sm text-zinc-300">Cached files (${(s.disk_files||[]).length})</summary><p class="miru-note mt-2">Cache files are separate from routes. Stored in ${escapeHtml(s.rules_dir||'')}</p><div class="mt-3 max-h-64 overflow-auto">${(s.disk_files||[]).map(f=>`<div class="flex justify-between gap-3 py-2 border-b text-xs"><span class="font-mono break-all">${escapeHtml(f.name)}</span><span class="miru-muted">${formatBytes(f.size)}</span></div>`).join('')||'<p class="miru-note">No cached files.</p>'}</div></details>
   </div>`;
 }
 function bindSettingsDirectivesEvents() {
-  const refresh=()=>{const box=document.getElementById('settings-sub-content');box.innerHTML=renderSettingsDirectives(state.local);bindSettingsDirectivesEvents();};
-  const input=document.getElementById('installed-search');if(input)input.oninput=e=>{state.installedSearch=e.target.value;const pos=e.target.selectionStart;refresh();const next=document.getElementById('installed-search');next.focus();next.setSelectionRange(pos,pos);};
-  const filter=document.getElementById('installed-filter');if(filter)filter.onchange=e=>{state.installedFilter=e.target.value;refresh();};
+  const add=document.getElementById('new-inline-ruleset');if(add)add.onclick=()=>openInlineRuleset();
+  document.querySelectorAll('[data-inline-edit]').forEach(b=>b.onclick=()=>openInlineRuleset(b.dataset.inlineEdit));
+  const input=document.getElementById('installed-search');if(input)input.oninput=e=>{state.installedSearch=e.target.value;refreshSettingsTable();};
+  const filter=document.getElementById('installed-filter');if(filter)filter.onchange=e=>{state.installedFilter=e.target.value;refreshSettingsTable();};
   document.querySelectorAll('[data-preview-provider]').forEach(b=>b.onclick=()=>openPreviewModal({provider:b.dataset.previewProvider}, b.dataset.previewProvider));
   document.querySelectorAll('[data-edit-rule]').forEach(b=>b.onclick=()=>openEditRuleModal(b.dataset.editRule));
   document.querySelectorAll('[data-delete-rule]').forEach(b=>b.onclick=()=>confirmDeleteRule(b.dataset.deleteRule));
+}
+
+// Inline providers have no rule cache. All changes to the payload and its
+// optional route go in one guarded request pinned to this dialog's revision.
+function renderInlineRow(provider, targets) {
+  const name=escapeHtml(provider.name);
+  return `<tr><td class="px-4 py-3"><strong class="font-mono text-zinc-200">${name}</strong></td><td class="px-4 py-3">${targets.length?targets.map(getTargetBadge).join(' '):'<span class="miru-muted">Not routed</span>'}</td><td class="px-4 py-3">Classical · Inline</td><td class="px-4 py-3 miru-muted">In configuration</td><td class="px-4 py-3 text-right"><button class="miru-button" data-preview-provider="${name}">View</button> <button class="miru-button" data-inline-edit="${name}">Manage inline</button></td></tr>`;
+}
+async function openInlineRuleset(name='') {
+  const local=state.local, rules=local.rules||[], revision=local.revision;
+  const modal=beginConfigModal(), box=document.createElement('section');
+  box.className='bg-zinc-950 text-zinc-200 border border-zinc-800 rounded-lg p-4 w-full max-w-2xl max-h-[90vh] overflow-auto space-y-3';
+  box.setAttribute('role','dialog');box.setAttribute('aria-modal','true');box.setAttribute('aria-labelledby','inline-title');
+  const attrs='class="w-full bg-zinc-900 border border-zinc-700 rounded px-2 py-2"';
+  const targets=rules.map(parseMihomoRule).filter(r=>r.type==='RULE-SET'&&r.payload===name).map(r=>r.target), options=Array.from(new Set(local.routing_targets||local.proxy_groups||[]));
+  const route=rules.findIndex(r=>{const p=parseMihomoRule(r);return p.type==='RULE-SET'&&p.payload===name;});
+  const routed=targets.length>0, blocked=(local.quic_blocked||[]).includes(name);
+  box.innerHTML=`<div class="flex justify-between gap-2"><h3 id="inline-title" class="font-semibold">${name?'Manage inline ruleset':'New inline ruleset'}</h3><button class="miru-button" id="inline-close" aria-label="Close inline editor">Close</button></div>
+    <label class="block">Name<input id="inline-name" ${attrs} autocomplete="off" ${name?'readonly':''}></label>
+    <label class="block">Payload <small>(one classical condition per line, without a destination)</small><textarea id="inline-payload" rows="7" ${attrs} spellcheck="false" placeholder="DOMAIN,example.org"></textarea></label>
+    <label class="block"><input type="checkbox" id="inline-enabled"> Enable routing for this ruleset</label>
+    <p class="miru-note">Turning routing off keeps the payload and removes all its direct routes and their automatic QUIC block.</p>
+    <fieldset id="inline-routing" class="space-y-2"><label class="block">Destination<select id="inline-target" ${attrs}>${options.map(x=>`<option value="${escapeHtml(x)}">${escapeHtml(x)}</option>`).join('')}</select></label>
+    <label class="block">Position<select id="inline-position" ${attrs}>${placementOptions(rules,-1,{defaultLabel:routed?'Keep current position':'Before terminal MATCH (or at end)',skipIndex:route})}</select></label>
+    <label class="block"><input type="checkbox" id="inline-quic"> Add automatic QUIC block before this route</label></fieldset>
+    ${targets.length>1?'<p class="miru-note">There are multiple routes for this set. Edit a particular route in Routes; turning routing off removes them all.</p>':''}
+    <div id="inline-issue" role="alert" class="text-sm text-amber-300"></div>
+    <div class="flex flex-wrap gap-2"><button class="miru-button miru-primary" id="inline-save" disabled>Save</button>${name?'<button class="miru-button miru-danger" id="inline-delete" disabled>Delete ruleset…</button>':''}</div>
+    <div id="inline-delete-step" hidden><p>Delete this payload, all its direct routes and their automatic QUIC block?</p><button class="miru-button miru-danger" id="inline-delete-confirm">Delete ruleset</button> <button class="miru-button" id="inline-delete-cancel">Keep ruleset</button></div>`;
+  modal.replaceChildren(box);modal.classList.remove('hidden');modal.classList.add('flex');
+  const get=id=>box.querySelector('#'+id), active=()=>box.parentNode===modal&&!modal.classList.contains('hidden');
+  const close=modalCloser(modal);
+  const issue=get('inline-issue'), save=get('inline-save'), del=get('inline-delete'), payload=get('inline-payload'), enabled=get('inline-enabled'),target=get('inline-target'), pos=get('inline-position'), quic=get('inline-quic');
+  let original='',ready=!name;
+  function update(){get('inline-routing').disabled=!ready||!enabled.checked;pos.disabled=local.rules_positional===false;payload.disabled=!ready;enabled.disabled=!ready;get('inline-name').disabled=!ready;save.disabled=!ready;if(del)del.disabled=!ready;}
+  box.onclick=e=>e.stopPropagation();modal.onclick=close;get('inline-close').onclick=close;box.onkeydown=e=>{if(e.key==='Escape')close();};
+  get('inline-name').value=name;enabled.checked=routed;target.value=targets[0]||options[0]||'';quic.checked=blocked;enabled.onchange=update;
+  if(del){del.onclick=()=>{get('inline-delete-step').hidden=false;get('inline-delete-confirm').focus();};get('inline-delete-cancel').onclick=()=>{get('inline-delete-step').hidden=true;};get('inline-delete-confirm').onclick=()=>submit(true);}
+  async function submit(remove){
+    if(!ready||!active())return;
+    const selected=get('inline-name').value.trim();const rows=payload.value.split(/\r?\n/);if(rows[rows.length-1]==='')rows.pop();
+    if(!remove&&(!selected||!rows.length)){issue.textContent='Enter a name and at least one payload line.';return;}
+    const data={name:selected};if(!name||payload.value!==original)data.payload=rows;
+    const index=Number(pos.value);let expectedRule;
+    if(!remove&&(!name||enabled.checked!==routed||enabled.checked&&(target.value!==targets[0]||index>=0||quic.checked!==blocked))){
+      data.route={enabled:enabled.checked};
+      if(enabled.checked){data.route.proxy_group=target.value;data.route.block_quic=quic.checked;if(index>=0){data.route.index=index;expectedRule=rules[index]||'';}}
+    }
+    if(!remove&&name&&!data.payload&&!data.route){close();return;}
+    ready=false;update();issue.textContent='';
+    try {
+      await checkedFetch('/api/inline-rulesets'+(remove?'?name='+encodeURIComponent(name):''),{
+        method:remove?'DELETE':name?'PUT':'POST',configRevision:revision,expectedRule,
+        ...(!remove?{headers:{'Content-Type':'application/json'},body:JSON.stringify(data)}:{})});
+      if(active())close();await refreshAfterRuleEdit(close.scope);showToast(remove?'Inline ruleset deleted':'Inline ruleset saved','success');
+    } catch(err){if(active())issue.textContent=err.message;else if(err.status===409||err.status===428)showToast(err.message,'error');}
+    finally{if(active()){ready=true;update();}}
+  }
+  save.onclick=()=>submit(false);update();
+  if(name){
+    issue.textContent='Loading payload…';
+    try {
+      const r=await checkedFetch('/api/inline-rulesets?name='+encodeURIComponent(name));const data=await r.json();if(!active())return;
+      if(data.revision!==revision){close();await refreshAfterRuleEdit(close.scope);showToast('Configuration changed. Reopen the ruleset.','error');return;}
+      original=data.payload.join('\n');payload.value=original;issue.textContent='';ready=true;update();
+    } catch(err){if(active())issue.textContent=err.message;}
+  }
 }
 
 function openProxyGroupModal(groupName = null) {
@@ -1793,13 +2157,14 @@ function openProxyGroupModal(groupName = null) {
   const currentDisableUdp = group && group.disable_udp !== undefined ? group.disable_udp : false;
   const currentFilter = group ? (group.filter || '') : '';
   const currentExcludeFilter = group ? (group.exclude_filter || '') : '';
+  const includeAll = !!group?.include_all;
   const includeAllProxies = !!group?.include_all_proxies;
   const includeAllProviders = !!group?.include_all_providers;
 
   const discovered = (state.local.discovered_proxies || state.local.routing_targets || ['DIRECT', 'REJECT', 'GLOBAL']).filter(p => p !== groupName);
   const allProviders = (state.local.proxy_providers || []).map(provider => provider.name);
 
-  const modal = document.getElementById('modal-container');
+  const modal = beginConfigModal();
 
   const renderDynamicFields = (t) => {
     if (t === 'url-test' || t === 'fallback') {
@@ -1835,6 +2200,8 @@ function openProxyGroupModal(groupName = null) {
             <select id="modal-group-strategy" class="h-8 w-full px-2.5 bg-zinc-900 border border-zinc-800 rounded-md text-zinc-100 focus:border-zinc-500 focus:outline-none text-xs">
               <option value="consistent-hashing" ${currentStrategy === 'consistent-hashing' ? 'selected' : ''}>consistent-hashing</option>
               <option value="round-robin" ${currentStrategy === 'round-robin' ? 'selected' : ''}>round-robin</option>
+              <option value="sticky-sessions" ${currentStrategy === 'sticky-sessions' ? 'selected' : ''}>sticky-sessions</option>
+              ${!['consistent-hashing','round-robin','sticky-sessions'].includes(currentStrategy) ? `<option value="${escapeHtml(currentStrategy)}" selected>${escapeHtml(currentStrategy)}</option>` : ''}
             </select>
           </div>
           <div>
@@ -1903,16 +2270,26 @@ function openProxyGroupModal(groupName = null) {
           ${renderDynamicFields(currentType)}
         </div>
 
+        <fieldset class="space-y-2">
+          <legend class="text-zinc-300 font-medium">Include proxy sources</legend>
+          <div class="flex flex-wrap gap-3">
+            <label><input type="checkbox" id="miru-include-all" ${includeAll ? 'checked' : ''}> All proxies and providers</label>
+            <label><input type="checkbox" id="miru-include-all-proxies" ${includeAllProxies ? 'checked' : ''}> All proxies</label>
+            <label><input type="checkbox" id="miru-include-all-providers" ${includeAllProviders ? 'checked' : ''}> All providers</label>
+          </div>
+          <p class="miru-note">“All proxies and providers” includes both sources without changing the two individual settings.</p>
+        </fieldset>
+
         <div id="modal-group-proxies"></div>
         <div id="modal-group-use"></div>
 
         <div class="grid grid-cols-2 gap-3 pt-1">
           <div>
-            <label class="block text-zinc-400 mb-1 font-mono text-[11px]">Filter Regex (optional)</label>
+            <label class="block text-zinc-400 mb-1 font-mono text-[11px]" for="modal-group-filter">Filter Regex (optional)</label>
             <input id="modal-group-filter" type="text" value="${escapeHtml(currentFilter)}" placeholder="e.g. (HK|US|SG)" class="h-8 w-full px-2.5 bg-zinc-900 border border-zinc-800 rounded text-zinc-200 font-mono focus:border-zinc-500 focus:outline-none text-xs">
           </div>
           <div>
-            <label class="block text-zinc-400 mb-1 font-mono text-[11px]">Exclude Filter (optional)</label>
+            <label class="block text-zinc-400 mb-1 font-mono text-[11px]" for="modal-group-exclude">Exclude Filter (optional)</label>
             <input id="modal-group-exclude" type="text" value="${escapeHtml(currentExcludeFilter)}" placeholder="e.g. (Traffic|Expired)" class="h-8 w-full px-2.5 bg-zinc-900 border border-zinc-800 rounded text-zinc-200 font-mono focus:border-zinc-500 focus:outline-none text-xs">
           </div>
         </div>
@@ -1920,7 +2297,7 @@ function openProxyGroupModal(groupName = null) {
 
       <div class="flex items-center justify-end gap-2 pt-3 border-t border-zinc-800">
         <button id="modal-group-cancel" class="h-8 px-3 rounded-md text-xs font-medium text-zinc-300 hover:text-zinc-100 bg-zinc-900 border border-zinc-800 hover:bg-zinc-800 transition-colors">Cancel</button>
-        <label class="text-xs"><input type="checkbox" id="miru-include-all-proxies" ${includeAllProxies ? "checked" : ""}> All proxies</label><label class="text-xs"><input type="checkbox" id="miru-include-all-providers" ${includeAllProviders ? "checked" : ""}> All providers</label><button id="modal-group-save" class="h-8 px-3 rounded-md text-xs font-semibold bg-zinc-100 hover:bg-zinc-200 text-zinc-950 transition-colors">Save & Reload</button>
+        <button id="modal-group-save" class="h-8 px-3 rounded-md text-xs font-semibold bg-zinc-100 hover:bg-zinc-200 text-zinc-950 transition-colors">Save & Reload</button>
       </div>
     </div>
   `;
@@ -1928,11 +2305,7 @@ function openProxyGroupModal(groupName = null) {
   modal.classList.remove('hidden');
   modal.classList.add('flex');
 
-  const closeModal = () => {
-    modal.classList.add('hidden');
-    modal.classList.remove('flex');
-    modal.innerHTML = '';
-  };
+  const closeModal = modalCloser(modal);
 
   document.getElementById('modal-group-close').onclick = closeModal;
   document.getElementById('modal-group-cancel').onclick = closeModal;
@@ -1987,9 +2360,13 @@ function openProxyGroupModal(groupName = null) {
     'modal-group-url': 'url', 'modal-group-interval': 'interval', 'modal-group-tolerance': 'tolerance',
     'modal-group-strategy': 'strategy', 'modal-group-lazy': 'lazy', 'modal-group-disable-udp': 'disable_udp',
     'modal-group-filter': 'filter', 'modal-group-exclude': 'exclude_filter',
-    'miru-include-all-proxies': 'include_all_proxies', 'miru-include-all-providers': 'include_all_providers',
+    'miru-include-all': 'include_all', 'miru-include-all-proxies': 'include_all_proxies', 'miru-include-all-providers': 'include_all_providers',
   };
-  const fieldValue = el => el.type === 'checkbox' ? el.checked : el.value.trim();
+  const fieldValue = el => {
+    if (el.type === 'checkbox') return el.checked;
+    // Whitespace can be significant in a regular expression.
+    return ['modal-group-filter', 'modal-group-exclude'].includes(el.id) ? el.value : el.value.trim();
+  };
   const initialFields = new Map();
   const draft = new Map();
   const bindFields = () => {
@@ -2024,7 +2401,7 @@ function openProxyGroupModal(groupName = null) {
       return;
     }
     const t = typeSelect.value;
-    if (!isEdit && !proxies.length && !use.length && !document.getElementById('miru-include-all-proxies').checked && !document.getElementById('miru-include-all-providers').checked) {
+    if (!isEdit && !proxies.length && !use.length && !document.getElementById('miru-include-all').checked && !document.getElementById('miru-include-all-proxies').checked && !document.getElementById('miru-include-all-providers').checked) {
       showToast('At least one proxy or proxy-provider must be selected', 'warning');
       return;
     }
@@ -2064,8 +2441,7 @@ function openProxyGroupModal(groupName = null) {
         showToast(`Proxy group "${name}" created`, 'success');
       }
       closeModal();
-      await fetchLocal();
-      render();
+      await refreshAfterWrite(closeModal.scope);
     } catch (err) {
       showToast(err.message, 'error');
       saveBtn.disabled = false;
@@ -2075,7 +2451,7 @@ function openProxyGroupModal(groupName = null) {
 }
 
 function confirmDeleteProxyGroup(groupName) {
-  const modal = document.getElementById('modal-container');
+  const modal = beginConfigModal();
   modal.innerHTML = `
     <div class="bg-zinc-950 border border-zinc-800 rounded-lg p-6 max-w-sm w-full space-y-4 shadow-2xl relative" onclick="event.stopPropagation()">
       <div>
@@ -2094,11 +2470,7 @@ function confirmDeleteProxyGroup(groupName) {
   modal.classList.remove('hidden');
   modal.classList.add('flex');
 
-  const closeModal = () => {
-    modal.classList.add('hidden');
-    modal.classList.remove('flex');
-    modal.innerHTML = '';
-  };
+  const closeModal = modalCloser(modal);
   document.getElementById('modal-del-group-cancel').onclick = closeModal;
   modal.onclick = closeModal;
 
@@ -2110,8 +2482,7 @@ function confirmDeleteProxyGroup(groupName) {
       await API.deleteProxyGroup(groupName);
       showToast(`Proxy group "${groupName}" deleted`, 'success');
       closeModal();
-      await fetchLocal();
-      render();
+      await refreshAfterWrite(closeModal.scope);
     } catch (err) {
       showToast(err.message, 'error');
       btn.disabled = false;
@@ -2143,9 +2514,12 @@ function openProxyProviderModal(provName = null) {
   const currentHcLazy = hc.lazy !== undefined ? hc.lazy : true;
   const currentHcExpected = hc.expected_status !== undefined ? hc.expected_status : '';
 
-  const groups = state.local.routing_targets || state.local.proxy_groups || ['DIRECT', 'REJECT'];
+  // Empty selects Mihomo's direct default. Preserve an explicitly stored
+  // DIRECT on an untouched edit without listing that route a second time.
+  const selectedProxy = currentProxy === 'DIRECT' ? '' : currentProxy;
+  const groups = [...new Set([...(state.local.routing_targets || state.local.proxy_groups || ['DIRECT', 'REJECT']), selectedProxy])].filter(g => g && g !== 'DIRECT');
 
-  const modal = document.getElementById('modal-container');
+  const modal = beginConfigModal();
   modal.innerHTML = `
     <div class="bg-zinc-950 border border-zinc-800 rounded-lg p-6 max-w-xl w-full space-y-4 shadow-2xl relative flex flex-col max-h-[90vh] overflow-y-auto" onclick="event.stopPropagation()">
       <div class="flex items-center justify-between border-b border-zinc-800 pb-3">
@@ -2192,8 +2566,8 @@ function openProxyProviderModal(provName = null) {
           <div>
             <label class="block text-zinc-300 mb-1 font-medium">Download Proxy Routing</label>
             <select id="modal-prov-proxy" class="h-8 w-full px-2 bg-zinc-900 border border-zinc-800 rounded-md text-zinc-100 focus:border-zinc-500 focus:outline-none text-xs font-mono">
-              <option value="" ${!currentProxy ? 'selected' : ''}>DIRECT (default / direct)</option>
-              ${groups.map(g => `<option value="${escapeHtml(g)}" ${g === currentProxy ? 'selected' : ''}>${escapeHtml(g)}</option>`).join('')}
+              <option value="" ${!selectedProxy ? 'selected' : ''}>DIRECT (default / direct)</option>
+              ${groups.map(g => `<option value="${escapeHtml(g)}" ${g === selectedProxy ? 'selected' : ''}>${escapeHtml(g)}</option>`).join('')}
             </select>
           </div>
           <div>
@@ -2262,11 +2636,7 @@ function openProxyProviderModal(provName = null) {
   modal.classList.remove('hidden');
   modal.classList.add('flex');
 
-  const closeModal = () => {
-    modal.classList.add('hidden');
-    modal.classList.remove('flex');
-    modal.innerHTML = '';
-  };
+  const closeModal = modalCloser(modal);
 
   document.getElementById('modal-prov-close').onclick = closeModal;
   document.getElementById('modal-prov-cancel').onclick = closeModal;
@@ -2298,11 +2668,16 @@ function openProxyProviderModal(provName = null) {
     }
     const t = typeSelect.value;
     const url = document.getElementById('modal-prov-url').value.trim();
+    if (t === 'http' && !url && !urlConfigured) {
+      showToast('An HTTP provider requires a URL.', 'error');
+      document.getElementById('modal-prov-url').focus();
+      return;
+    }
     const path = document.getElementById('modal-prov-path').value.trim();
     const interval = parseInt(document.getElementById('modal-prov-interval').value, 10) || 0;
     const proxy = document.getElementById('modal-prov-proxy').value;
-    const filter = document.getElementById('modal-prov-filter').value.trim();
-    const excludeFilter = document.getElementById('modal-prov-exclude-filter').value.trim();
+    const filter = document.getElementById('modal-prov-filter').value;
+    const excludeFilter = document.getElementById('modal-prov-exclude-filter').value;
     const excludeType = document.getElementById('modal-prov-exclude-type').value.trim();
 
     const isHc = document.getElementById('modal-prov-hc-enable').checked;
@@ -2333,7 +2708,7 @@ function openProxyProviderModal(provName = null) {
     if (t === 'http' && url) payload.url = url;
     if (isEdit) {
       // Only send optional fields that changed; unchanged legacy values stay as-is.
-      if (proxy !== currentProxy) payload.proxy = proxy;
+      if (proxy !== selectedProxy) payload.proxy = proxy;
       if (filter !== currentFilter) payload.filter = filter;
       if (excludeFilter !== currentExcludeFilter) payload.exclude_filter = excludeFilter;
       if (excludeType !== currentExcludeType) payload.exclude_type = excludeType;
@@ -2359,8 +2734,7 @@ function openProxyProviderModal(provName = null) {
         showToast(`Proxy provider "${name}" created`, 'success');
       }
       closeModal();
-      await fetchLocal();
-      render();
+      await refreshAfterWrite(closeModal.scope);
     } catch (err) {
       showToast(err.message, 'error');
       saveBtn.disabled = false;
@@ -2370,7 +2744,7 @@ function openProxyProviderModal(provName = null) {
 }
 
 function confirmDeleteProxyProvider(provName) {
-  const modal = document.getElementById('modal-container');
+  const modal = beginConfigModal();
   modal.innerHTML = `
     <div class="bg-zinc-950 border border-zinc-800 rounded-lg p-6 max-w-sm w-full space-y-4 shadow-2xl relative" onclick="event.stopPropagation()">
       <div>
@@ -2389,11 +2763,7 @@ function confirmDeleteProxyProvider(provName) {
   modal.classList.remove('hidden');
   modal.classList.add('flex');
 
-  const closeModal = () => {
-    modal.classList.add('hidden');
-    modal.classList.remove('flex');
-    modal.innerHTML = '';
-  };
+  const closeModal = modalCloser(modal);
   document.getElementById('modal-del-prov-cancel').onclick = closeModal;
   modal.onclick = closeModal;
 
@@ -2405,8 +2775,7 @@ function confirmDeleteProxyProvider(provName) {
       await API.deleteProxyProvider(provName);
       showToast(`Proxy provider "${provName}" deleted`, 'success');
       closeModal();
-      await fetchLocal();
-      render();
+      await refreshAfterWrite(closeModal.scope);
     } catch (err) {
       showToast(err.message, 'error');
       btn.disabled = false;
@@ -2424,7 +2793,7 @@ function openRawRuleModal(index = -1) {
   const groups = state.local.routing_targets || state.local.proxy_groups || ['DIRECT', 'REJECT'];
   const allTargets = ['DIRECT', 'REJECT', 'GLOBAL', ...groups.filter(g => !['DIRECT', 'REJECT', 'GLOBAL'].includes(g))];
 
-  const modal = document.getElementById('modal-container');
+  const modal = beginConfigModal();
   let isRawMode = false;
 
   const ruleTypes = [
@@ -2459,7 +2828,7 @@ function openRawRuleModal(index = -1) {
         <button id="modal-rule-close" class="text-zinc-500 hover:text-zinc-200 text-lg leading-none">&times;</button>
       </div>
 
-      <div class="flex items-center gap-1 bg-zinc-900/60 p-0.5 rounded-md border border-zinc-800 text-xs">
+      <div class="flex flex-wrap max-w-full items-center gap-1 bg-zinc-900/60 p-0.5 rounded-md border border-zinc-800 text-xs">
         <button id="modal-tab-visual" class="flex-1 py-1 px-2 rounded font-medium transition-colors bg-zinc-800 text-zinc-100 shadow-sm">Visual Builder</button>
         <button id="modal-tab-raw" class="flex-1 py-1 px-2 rounded font-medium transition-colors text-zinc-400 hover:text-zinc-200">Raw YAML String</button>
       </div>
@@ -2525,11 +2894,7 @@ function openRawRuleModal(index = -1) {
   modal.classList.remove('hidden');
   modal.classList.add('flex');
 
-  const closeModal = () => {
-    modal.classList.add('hidden');
-    modal.classList.remove('flex');
-    modal.innerHTML = '';
-  };
+  const closeModal = modalCloser(modal);
   document.getElementById('modal-rule-close').onclick = closeModal;
   document.getElementById('modal-rule-cancel').onclick = closeModal;
   modal.onclick = closeModal;
@@ -2619,7 +2984,7 @@ function openRawRuleModal(index = -1) {
 
     try {
       if (isEdit) {
-        await API.editRawRule(index, finalRuleStr);
+        await API.editRawRule(index, finalRuleStr, currentRuleStr);
         showToast(`Rule #${index + 1} ${finalRuleStr === currentRuleStr ? 'unchanged' : 'updated'}`, 'success');
       } else {
         const posEl = document.getElementById('modal-rule-position');
@@ -2628,8 +2993,7 @@ function openRawRuleModal(index = -1) {
         showToast('Rule added to sequence', 'success');
       }
       closeModal();
-      await fetchLocal();
-      render();
+      await refreshAfterWrite(closeModal.scope);
     } catch (err) {
       showToast(err.message, 'error');
       saveBtn.disabled = false;
@@ -2639,7 +3003,7 @@ function openRawRuleModal(index = -1) {
 }
 
 function confirmDeleteRawRule(index, ruleStr) {
-  const modal = document.getElementById('modal-container');
+  const modal = beginConfigModal();
   modal.innerHTML = `
     <div class="bg-zinc-950 border border-zinc-800 rounded-lg p-6 max-w-sm w-full space-y-4 shadow-2xl relative" onclick="event.stopPropagation()">
       <div>
@@ -2658,11 +3022,7 @@ function confirmDeleteRawRule(index, ruleStr) {
   modal.classList.remove('hidden');
   modal.classList.add('flex');
 
-  const closeModal = () => {
-    modal.classList.add('hidden');
-    modal.classList.remove('flex');
-    modal.innerHTML = '';
-  };
+  const closeModal = modalCloser(modal);
   document.getElementById('modal-del-raw-cancel').onclick = closeModal;
   modal.onclick = closeModal;
 
@@ -2671,11 +3031,10 @@ function confirmDeleteRawRule(index, ruleStr) {
     btn.disabled = true;
     btn.textContent = 'Deleting...';
     try {
-      await API.deleteRawRule(index);
+      await API.deleteRawRule(index, ruleStr);
       showToast(`Rule #${index + 1} deleted`, 'success');
       closeModal();
-      await fetchLocal();
-      render();
+      await refreshAfterWrite(closeModal.scope);
     } catch (err) {
       showToast(err.message, 'error');
       btn.disabled = false;
@@ -2687,34 +3046,38 @@ function confirmDeleteRawRule(index, ruleStr) {
 
 function openDomainsModal() {
   if (!state.local) { showToast('Load local configuration first','error'); return; }
-  const targets = state.local.routing_targets || state.local.proxy_groups || ['DIRECT'];
+  const targets = availableRouteTargets(state.local);
+  const defaultTarget = preferredRouteTarget(state.local, targets);
   const rules = state.local.rules || [];
-  const modal = document.getElementById('modal-container');
+  const modal = beginConfigModal();
   modal.innerHTML = `
     <div class="bg-zinc-950 border border-zinc-800 rounded-lg p-6 max-w-lg w-full space-y-4" onclick="event.stopPropagation()">
       <h3 class="text-sm font-semibold">Route custom domains</h3>
       <p class="text-xs text-zinc-400">One domain per line. No protocol or path. Rules are inserted before MATCH unless you choose a position.</p>
       <textarea id="custom-domains" rows="7" placeholder="example.com" class="w-full bg-zinc-900 rounded border p-2 text-sm font-mono"></textarea>
-      <label class="block text-xs">Target <select id="custom-target" class="bg-zinc-900 border rounded p-2 w-full">${targets.map(t=>`<option value="${escapeHtml(t)}" ${t==='VPN-NON-RU'?'selected':''}>${escapeHtml(t)}</option>`).join('')}</select></label>
+      <label class="block text-xs">Target <select id="custom-target" class="bg-zinc-900 border rounded p-2 w-full">${targets.map(t=>`<option value="${escapeHtml(t)}" ${t===defaultTarget?'selected':''}>${escapeHtml(t)}</option>`).join('')}</select></label>
       <label class="block text-xs">Position <select id="custom-position" class="bg-zinc-900 border rounded p-2 w-full font-mono text-xs">${placementOptions(rules)}</select></label>
       <div id="custom-warning" class="hidden p-2.5 rounded-md bg-amber-500/10 border border-amber-500/30 text-[11px] text-amber-200 leading-relaxed"></div>
       <label class="text-xs"><input id="custom-exact" type="checkbox"> Exact domain only (otherwise include subdomains)</label>
       <div class="flex justify-end gap-2"><button id="custom-cancel" class="p-2 text-xs">Cancel</button><button id="custom-save" class="bg-zinc-100 text-zinc-950 rounded p-2 text-xs">Apply</button></div>
     </div>`;
   modal.classList.remove('hidden'); modal.classList.add('flex');
-  const close = () => {modal.classList.add('hidden');modal.classList.remove('flex');modal.innerHTML='';};
+  const close=modalCloser(modal);
   modal.onclick=close;
   document.getElementById('custom-cancel').onclick=close;
   const positionEl=document.getElementById('custom-position');
   const warningEl=document.getElementById('custom-warning');
+  const readDomains = () => document.getElementById('custom-domains').value.split(/[\r\n,\s]+/).filter(Boolean);
+  const save = document.getElementById('custom-save');
   const updateWarning=()=>{
     const signature=document.getElementById('custom-target').value;
     const exact=document.getElementById('custom-exact').checked;
     const kind=exact?'DOMAIN':'DOMAIN-SUFFIX';
-    const proposed=document.getElementById('custom-domains').value.split(/[\r\n,\s]+/).filter(Boolean).map(d=>{
+    const proposed=readDomains().map(d=>{
       const domain=d.toLowerCase().replace(/^\+?\.?/, '').replace(/\.$/, '');
       return `${kind},${domain},${signature}`;
     });
+    save.disabled = !proposed.length || !targets.includes(signature);
     const message=shadowWarning(rules, parseInt(positionEl.value,10), proposed);
     warningEl.textContent=message;
     warningEl.classList.toggle('hidden',!message);
@@ -2724,33 +3087,35 @@ function openDomainsModal() {
   document.getElementById('custom-exact').onchange=updateWarning;
   positionEl.onchange=updateWarning;
   updateWarning();
-  document.getElementById('custom-save').onclick=async()=>{
-    const btn=document.getElementById('custom-save');btn.disabled=true;
+  save.onclick=async()=>{
+    const domains = readDomains();
+    const target = document.getElementById('custom-target').value;
+    if (!domains.length || !targets.includes(target) || save.disabled) return;
+    save.disabled=true;
     try {
-      const domains=document.getElementById('custom-domains').value.split(/[\r\n,\s]+/).filter(Boolean);
-      const payload={domains,proxy_group:document.getElementById('custom-target').value,exact:document.getElementById('custom-exact').checked};
+      const payload={domains,proxy_group:target,exact:document.getElementById('custom-exact').checked};
       const position=parseInt(positionEl.value,10);
       if(position>=0) payload.index=position;
       await checkedFetch('/api/domains',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
-      close();showToast('Domains applied','success');await fetchLocal();render();
-    } catch(e){showToast(e.message,'error');btn.disabled=false;}
+      close();showToast('Domains applied','success');await refreshAfterWrite(close.scope);
+    } catch(e){showToast(e.message,'error');if (save.isConnected) updateWarning();}
   };
 }
 
 
 function openAddRuleModal(preset = null, catalogID = null) {
-  if (!state.local || (state.local.proxy_groups || []).length === 0) {
-    showToast('No proxy groups detected in Mihomo config.yaml', 'error');
+  if (!state.local || !availableRouteTargets(state.local).length) {
+    showToast('No routing targets are available', 'error');
     return;
   }
 
-  const groups = state.local.routing_targets || state.local.proxy_groups || ['DIRECT', 'REJECT'];
+  const groups = availableRouteTargets(state.local);
   const isGlobalQuic = state.local && !!state.local.global_quic_blocked;
   const defaultGroup = groups.includes('VPN-NON-RU') ? 'VPN-NON-RU' : groups.includes('UNBLOCK') ? 'UNBLOCK' :
                        groups.includes('PROXY') ? 'PROXY' :
                        groups.includes('STABLE') ? 'STABLE' : groups[0];
 
-  const modal = document.getElementById('modal-container');
+  const modal = beginConfigModal();
   const isCatalogPreset = !!(preset && catalogID && preset.id);
   const isCustom = !preset;
   const initialName = preset ? (preset.provider_name || (preset.category === 'geoip' ? 'geoip-' + preset.name : preset.name)) : '';
@@ -2819,6 +3184,7 @@ function openAddRuleModal(preset = null, catalogID = null) {
           </select>
         </div>
 
+        <label class="flex items-center gap-2"><input type="checkbox" id="modal-add-no-resolve" ${initialBehavior === 'ipcidr' ? 'checked' : ''}> no-resolve (skip DNS resolution for IP matches)</label>
         <div id="modal-add-warning" class="hidden p-2.5 rounded-md bg-amber-500/10 border border-amber-500/30 text-[11px] text-amber-200 leading-relaxed"></div>
 
         <div class="p-3 rounded-md ${isGlobalQuic ? 'bg-zinc-900/30 border border-zinc-800/60 opacity-60' : 'bg-zinc-900/60 border border-zinc-800 hover:border-zinc-700'} transition-colors">
@@ -2853,16 +3219,18 @@ function openAddRuleModal(preset = null, catalogID = null) {
   modal.classList.remove('hidden');
   modal.classList.add('flex');
 
-  const closeModal = () => {
-    modal.classList.add('hidden');
-    modal.classList.remove('flex');
-    modal.innerHTML = '';
-  };
+  const closeModal = modalCloser(modal);
 
   document.getElementById('modal-close').onclick = closeModal;
   document.getElementById('modal-cancel-btn').onclick = closeModal;
   modal.onclick = closeModal;
 
+  const addFlag = document.getElementById('modal-add-no-resolve');
+  let flagChosen = false;
+  addFlag.onchange = () => { flagChosen = true; };
+  document.getElementById('modal-behavior').onchange = e => {
+    if (!isCatalogPreset && !flagChosen) addFlag.checked = e.target.value === 'ipcidr';
+  };
   const addPositionEl = document.getElementById('modal-add-position');
   const addWarningEl = document.getElementById('modal-add-warning');
   const updateAddWarning = () => {
@@ -2900,7 +3268,7 @@ function openAddRuleModal(preset = null, catalogID = null) {
         name: name,
         proxy_group: proxyGroup,
         interval: 21600,
-        no_resolve: (isCatalogPreset ? (preset.behavior || behavior) : behavior) === 'ipcidr',
+        no_resolve: addFlag.checked,
       };
       if (isCatalogPreset) {
         payload.catalog = catalogID;
@@ -2919,8 +3287,7 @@ function openAddRuleModal(preset = null, catalogID = null) {
 
       showToast(`Rule ${name} added and reloaded`, 'success');
       closeModal();
-      await fetchLocal();
-      await fetchCatalog(false);
+      await refreshAfterRuleEdit(closeModal.scope);
     } catch (err) {
       showToast(err.message, 'error');
       submitBtn.disabled = false;
@@ -2931,29 +3298,31 @@ function openAddRuleModal(preset = null, catalogID = null) {
   document.getElementById('modal-name').focus();
 }
 
-function openEditRuleModal(name) {
-  if (!state.local) return;
-  const groups = state.local.routing_targets || state.local.proxy_groups || ['DIRECT', 'REJECT'];
-
-  let currentGroup = groups.includes('VPN-NON-RU') ? 'VPN-NON-RU' : groups[0];
-  let routeIndex = -1;
-  (state.local.rules || []).forEach((r, i) => {
-    const parts = r.split(',').map(s => s.trim());
-    if (parts.length >= 3 && parts[0].toUpperCase() === 'RULE-SET' && parts[1].toLowerCase() === name.toLowerCase()) {
-      currentGroup = parts[2];
-      if (routeIndex < 0) routeIndex = i;
-    }
-  });
-
-  const prov = (state.local.rule_providers || []).find(p => p.name.toLowerCase() === name.toLowerCase());
-  const isQuic = (state.local.quic_blocked || []).some(q => q.toLowerCase() === name.toLowerCase());
-  const isGlobalQuic = state.local && !!state.local.global_quic_blocked;
+function openEditRuleModal(name, selectedIndex = null, view = state.local) {
+  if (!view) return;
+  if (view.rules_positional === false) {
+    showToast('Fix invalid YAML rule rows before editing routing.', 'error');
+    return;
+  }
+  const groups = availableRouteTargets(view);
+  const rulePositions = view.rules || [];
+  const matches = rulePositions.map((raw, index) => ({...parseMihomoRule(raw), index}))
+    .filter(row => row.type === 'RULE-SET' && row.payload === name);
+  if (selectedIndex !== null && !matches.some(row => row.index === selectedIndex)) {
+    showToast('Selected ruleset route is no longer available.', 'error');
+    return;
+  }
+  let routeIndex = selectedIndex ?? (matches.length === 1 ? matches[0].index : -1);
+  const prov = (view.rule_providers || []).find(p => p.name === name);
+  const isQuic = (view.quic_blocked || []).includes(name);
+  const isGlobalQuic = !!view.global_quic_blocked;
 
   const urlConfigured = !!(prov && prov.url_configured);
   const currentBehavior = prov ? prov.behavior : 'domain';
   const currentFormat = prov ? prov.format : 'mrs';
 
-  const modal = document.getElementById('modal-container');
+  const modal = beginConfigModal();
+  modal.dataset.configRevision = view.revision || '';
   modal.innerHTML = `
     <div class="bg-zinc-950 border border-zinc-800 rounded-lg p-6 max-w-lg w-full space-y-5 shadow-2xl relative" onclick="event.stopPropagation()">
       <div class="flex items-center justify-between border-b border-zinc-800 pb-3">
@@ -2965,20 +3334,25 @@ function openEditRuleModal(name) {
       </div>
 
       <div class="space-y-4 text-xs">
+        ${matches.length ? `<label class="block text-zinc-300">Route to edit
+          <select id="modal-edit-route" class="miru-button w-full">
+            ${matches.length > 1 ? '<option value="" disabled>Choose a route…</option>' : ''}
+            ${matches.map(row => `<option value="${row.index}">#${row.index + 1}: ${escapeHtml(rulePositions[row.index])}</option>`).join('')}
+          </select></label>` : '<p class="text-zinc-400">This ruleset has no route yet.</p>'}
+
         <div>
-          <label class="block text-zinc-300 mb-1 font-medium">Destination</label>
+          <label for="modal-edit-group" class="block text-zinc-300 mb-1 font-medium">Destination</label>
           <select id="modal-edit-group" class="h-9 w-full px-3 bg-zinc-900 border border-zinc-800 rounded-md text-zinc-100 font-medium focus:border-zinc-500 focus:outline-none">
-            ${groups.map(g => `<option value="${escapeHtml(g)}" ${g === currentGroup ? 'selected' : ''}>${escapeHtml(g)}</option>`).join('')}
           </select>
         </div>
 
         <div>
-          <label class="block text-zinc-300 mb-1 font-medium">Position</label>
+          <label for="modal-edit-position" class="block text-zinc-300 mb-1 font-medium">Position</label>
           <select id="modal-edit-position" class="h-9 w-full px-3 bg-zinc-900 border border-zinc-800 rounded-md text-zinc-100 font-mono text-xs focus:border-zinc-500 focus:outline-none">
-            ${placementOptions(state.local.rules || [], -1, { defaultLabel: 'Keep current position', skipIndex: routeIndex })}
           </select>
         </div>
 
+        <label class="flex items-center gap-2"><input type="checkbox" id="modal-edit-no-resolve"> no-resolve (skip DNS resolution for IP matches)</label>
         <div id="modal-edit-warning" class="hidden p-2.5 rounded-md bg-amber-500/10 border border-amber-500/30 text-[11px] text-amber-200 leading-relaxed"></div>
 
         <div class="p-3 rounded-md ${isGlobalQuic ? 'bg-zinc-900/30 border border-zinc-800/60 opacity-60' : 'bg-zinc-900/60 border border-zinc-800 hover:border-zinc-700'} transition-colors">
@@ -3002,7 +3376,7 @@ function openEditRuleModal(name) {
           </label>
         </div>
 
-        ${prov ? `
+        ${prov && prov.type !== 'inline' ? `
           <div class="pt-2 border-t border-zinc-800/80 space-y-3">
             <div class="text-[11px] font-medium text-zinc-400 uppercase tracking-wider">Provider Settings</div>
             <div>
@@ -3042,17 +3416,17 @@ function openEditRuleModal(name) {
   modal.classList.remove('hidden');
   modal.classList.add('flex');
 
-  const closeModal = () => {
-    modal.classList.add('hidden');
-    modal.classList.remove('flex');
-    modal.innerHTML = '';
-  };
+  const closeModal = modalCloser(modal);
 
   document.getElementById('modal-edit-close').onclick = closeModal;
   document.getElementById('modal-edit-cancel').onclick = closeModal;
   modal.onclick = closeModal;
 
   const editPositionEl = document.getElementById('modal-edit-position');
+  const sourceChoice = document.getElementById('modal-edit-route');
+  const groupEl = document.getElementById('modal-edit-group');
+  const flagEl = document.getElementById('modal-edit-no-resolve');
+  const saveBtn = document.getElementById('modal-edit-save');
   const editWarningEl = document.getElementById('modal-edit-warning');
   const updateEditWarning = () => {
     const position = parseInt(editPositionEl.value, 10);
@@ -3062,13 +3436,34 @@ function openEditRuleModal(name) {
       return;
     }
     const proposed = [`RULE-SET,${name},${document.getElementById('modal-edit-group').value}`];
-    const message = shadowWarning(state.local.rules || [], position, proposed, routeIndex);
+    const message = shadowWarning(rulePositions, position, proposed, routeIndex);
     editWarningEl.textContent = message;
     editWarningEl.classList.toggle('hidden', !message);
   };
-  document.getElementById('modal-edit-group').onchange = updateEditWarning;
+  const displayRow = () => {
+    const row = matches.find(m => m.index === routeIndex);
+    const target = row ? row.target : preferredRouteTarget(view, groups);
+    // Keep an inherited/undiscovered current target rather than silently
+    // substituting the browser's first available option on an unrelated edit.
+    const options = row && target && !groups.includes(target) ? [target, ...groups] : groups;
+    groupEl.innerHTML = options.map(g => `<option value="${escapeHtml(g)}">${escapeHtml(g)}</option>`).join('');
+    groupEl.value = target;
+    flagEl.checked = !!row?.noResolve;
+    editPositionEl.innerHTML = placementOptions(rulePositions, -1, {
+      defaultLabel: row ? 'Keep current position' : 'At bottom (before final MATCH if present)', skipIndex: routeIndex
+    });
+    const waiting = matches.length > 1 && !row;
+    groupEl.disabled = flagEl.disabled = editPositionEl.disabled = waiting;
+    saveBtn.disabled = waiting || !target;
+    updateEditWarning();
+  };
+  if (sourceChoice) {
+    sourceChoice.value = routeIndex < 0 ? '' : String(routeIndex);
+    sourceChoice.onchange = () => { routeIndex = Number(sourceChoice.value); displayRow(); };
+  }
+  displayRow();
+  groupEl.onchange = updateEditWarning;
   editPositionEl.onchange = updateEditWarning;
-  updateEditWarning();
 
   document.getElementById('modal-edit-save').onclick = async () => {
     const proxyGroup = document.getElementById('modal-edit-group').value;
@@ -3076,7 +3471,7 @@ function openEditRuleModal(name) {
     const behaviorSelect = document.getElementById('modal-edit-behavior');
     const formatSelect = document.getElementById('modal-edit-format');
 
-    const saveBtn = document.getElementById('modal-edit-save');
+    if (saveBtn.disabled || (matches.length && routeIndex < 0)) return;
     saveBtn.disabled = true;
     saveBtn.textContent = 'Saving...';
 
@@ -3087,20 +3482,22 @@ function openEditRuleModal(name) {
       };
       const position = parseInt(document.getElementById('modal-edit-position').value, 10);
       if (position >= 0) payload.index = position;
+      if (routeIndex >= 0) payload.route_index = routeIndex;
+      if (flagEl.checked !== !!matches.find(row => row.index === routeIndex)?.noResolve) payload.no_resolve = flagEl.checked;
       if (!isGlobalQuic) payload.block_quic = document.getElementById('modal-edit-quic').checked;
       const replacementUrl = urlInput ? urlInput.value.trim() : '';
       if (replacementUrl) payload.url = replacementUrl;
       if (behaviorSelect && behaviorSelect.value !== currentBehavior) payload.behavior = behaviorSelect.value;
       if (formatSelect && formatSelect.value !== currentFormat) payload.format = formatSelect.value;
 
-      const res = await API.editRule(payload);
+      const expected = routeIndex >= 0 ? rulePositions[routeIndex] : position >= 0 ? (rulePositions[position] ?? '') : undefined;
+      const res = await API.editRule(payload, expected);
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to update rule');
 
       showToast(`Rule ${name} updated successfully`, 'success');
       closeModal();
-      await fetchLocal();
-      await fetchCatalog(false);
+      await refreshAfterRuleEdit(closeModal.scope);
     } catch (err) {
       showToast(err.message, 'error');
       saveBtn.disabled = false;
@@ -3110,7 +3507,7 @@ function openEditRuleModal(name) {
 }
 
 function confirmDeleteRule(name) {
-  const modal = document.getElementById('modal-container');
+  const modal = beginConfigModal();
   modal.innerHTML = `
     <div class="bg-zinc-950 border border-zinc-800 rounded-lg p-6 max-w-sm w-full space-y-4 shadow-2xl relative" onclick="event.stopPropagation()">
       <div>
@@ -3137,11 +3534,7 @@ function confirmDeleteRule(name) {
   modal.classList.remove('hidden');
   modal.classList.add('flex');
 
-  const closeModal = () => {
-    modal.classList.add('hidden');
-    modal.classList.remove('flex');
-    modal.innerHTML = '';
-  };
+  const closeModal = modalCloser(modal);
 
   document.getElementById('modal-del-cancel').onclick = closeModal;
   modal.onclick = closeModal;
@@ -3159,8 +3552,7 @@ function confirmDeleteRule(name) {
 
       showToast(`Removed ${name}`, 'success');
       closeModal();
-      await fetchLocal();
-      await fetchCatalog(false);
+      await refreshAfterRuleEdit(closeModal.scope);
     } catch (err) {
       showToast(err.message, 'error');
       btn.disabled = false;
@@ -3169,215 +3561,163 @@ function confirmDeleteRule(name) {
   };
 }
 
-async function openPreviewModal(selector, displayName) {
-  const modal = document.getElementById('modal-container');
-  const title = displayName || selector.provider || selector.item || 'Selected source';
-  modal.innerHTML = `
-    <div class="bg-zinc-950 border border-zinc-800 rounded-lg p-6 max-w-2xl w-full space-y-4 shadow-2xl relative flex flex-col max-h-[85vh]" onclick="event.stopPropagation()">
-      <div class="flex items-center justify-between border-b border-zinc-800 pb-3">
-        <div>
-          <h3 class="font-semibold text-sm text-zinc-100 flex items-center gap-2">
-            Rule Preview: <span class="font-mono text-zinc-200">${escapeHtml(title)}</span>
-          </h3>
-          <p class="text-xs text-zinc-500 mt-0.5">Fetching and decoding ruleset content...</p>
-        </div>
-        <button id="modal-preview-close" class="text-zinc-500 hover:text-zinc-200 text-lg leading-none">&times;</button>
-      </div>
-
-      <div id="preview-body" class="flex-1 flex flex-col items-center justify-center py-12 text-zinc-500 font-mono text-xs">
-        <div class="w-5 h-5 border-2 border-zinc-400 border-t-transparent rounded-full spin mb-2"></div>
-        Downloading & decoding MRS payload...
-      </div>
-    </div>
-  `;
-
-  modal.classList.remove('hidden');
-  modal.classList.add('flex');
-
-  const closeModal = () => {
-    modal.classList.add('hidden');
-    modal.classList.remove('flex');
-    modal.innerHTML = '';
-  };
-
-  document.getElementById('modal-preview-close').onclick = closeModal;
-  modal.onclick = closeModal;
-
-  try {
-    const data = await API.previewRule(selector);
-    renderPreviewContent(data, closeModal);
-  } catch (err) {
-    const body = document.getElementById('preview-body');
-    const stale = err.status === 409;
-    if (body) {
-      body.innerHTML = `
-        <div class="text-center space-y-2 py-6">
-          <div class="text-red-400 font-medium">${stale ? 'Selection is stale' : 'Failed to load rule preview'}</div>
-          <div class="text-zinc-500 text-[11px] max-w-md font-mono">${escapeHtml(err.message)}</div>
-          ${stale
-            ? '<button id="preview-reload-catalog" class="mt-2 h-7 px-3 text-xs bg-zinc-900 border border-zinc-800 hover:bg-zinc-800 text-zinc-300 rounded">Reload catalog</button>'
-            : '<button id="preview-retry" class="mt-2 h-7 px-3 text-xs bg-zinc-900 border border-zinc-800 hover:bg-zinc-800 text-zinc-300 rounded">Retry</button>'}
-        </div>
-      `;
-      if (stale) {
-        const reload = document.getElementById('preview-reload-catalog');
-        if (reload) reload.onclick = async () => {
-          reload.disabled = true;
-          await fetchCatalog(false);
-          closeModal();
-          showToast('Catalog reloaded; select the ruleset again', 'info');
-        };
-      } else {
-        const retry = document.getElementById('preview-retry');
-        if (retry) retry.onclick = () => openPreviewModal(selector, displayName);
-      }
-    }
-  }
+async function previewResponse(response) {
+  if (response.ok) return response;
+  const data = await response.json().catch(() => ({}));
+  const err = new Error(data.error || `HTTP ${response.status}`);
+  err.status = response.status;
+  err.code = data.code;
+  throw err;
 }
 
-function renderPreviewContent(data, closeModal) {
+async function openPreviewModal(selector, displayName) {
   const modal = document.getElementById('modal-container');
-  const allRules = data.rules || [];
-  let filteredRules = allRules;
+  const dialog = document.createElement('section');
+  dialog.className = 'bg-zinc-950 text-zinc-200 border border-zinc-800 rounded-lg p-4 max-w-3xl w-full min-w-0 space-y-3 flex flex-col max-h-[88vh] shadow-2xl';
+  dialog.setAttribute('role','dialog');
+  dialog.setAttribute('aria-modal','true');
+  dialog.setAttribute('aria-labelledby','preview-title');
+  dialog.innerHTML = `
+    <div class="flex items-center justify-between gap-2"><h3 id="preview-title" class="min-w-0 break-all font-semibold text-sm"></h3>
+      <button id="modal-preview-close" aria-label="Close preview" class="h-11 px-4">&times;</button></div>
+    <p id="preview-summary" class="text-xs text-zinc-300"></p>
+    <label class="text-sm">Search all rules
+      <input id="preview-search" type="search" maxlength="128" class="block h-11 w-full mt-1 px-2 bg-zinc-900 border border-zinc-700 rounded" placeholder="Domain, address, or rule"></label>
+    <div id="preview-status" role="status" class="text-sm" aria-live="polite"></div>
+    <div id="preview-rules-container" class="min-h-[120px] max-h-[48vh] overflow-auto border border-zinc-800 rounded-md p-3">
+      <pre id="preview-rules-pre" class="text-zinc-200 text-xs font-mono whitespace-pre"></pre></div>
+    <div class="flex flex-wrap gap-2 items-center text-xs">
+      <button id="preview-prev" class="h-11 px-3 rounded bg-zinc-800 disabled:opacity-50">Previous</button>
+      <button id="preview-next" class="h-11 px-3 rounded bg-zinc-800 disabled:opacity-50">Next</button>
+      <button id="preview-copy-btn" class="h-11 px-3 rounded bg-zinc-800 disabled:opacity-50">Copy page</button>
+      <button id="preview-download-btn" class="h-11 px-3 rounded bg-zinc-800 disabled:opacity-50">Download full .txt</button>
+    </div>`;
+  modal.replaceChildren(dialog);
+  modal.classList.remove('hidden');
+  modal.classList.add('flex');
+  const el = id => dialog.querySelector('#'+id);
+  const title = displayName || selector.provider || selector.item || 'Selected source';
+  el('preview-title').textContent = 'Rule preview: '+title;
+  dialog.onclick = event => event.stopPropagation();
 
-  const sourceBadge = data.source === 'local'
-    ? '<span class="px-2 py-0.5 text-[10px] font-mono rounded border bg-emerald-500/10 text-emerald-400 border-emerald-500/20 font-medium">Local Disk</span>'
-    : '<span class="px-2 py-0.5 text-[10px] font-mono rounded border bg-sky-500/10 text-sky-400 border-sky-500/20 font-medium">Remote GitHub</span>';
-
-  const typeBadge = `<span class="px-2 py-0.5 text-[10px] font-mono rounded border bg-purple-500/10 text-purple-400 border-purple-500/20 uppercase font-medium">${escapeHtml(data.type || 'mrs')}</span>`;
-
-  modal.innerHTML = `
-    <div class="bg-zinc-950 border border-zinc-800 rounded-lg p-6 max-w-3xl w-full space-y-4 shadow-2xl relative flex flex-col max-h-[88vh]" onclick="event.stopPropagation()">
-      <div class="flex items-center justify-between border-b border-zinc-800 pb-3">
-        <div>
-          <div class="flex items-center gap-2 flex-wrap">
-            <h3 class="font-semibold text-sm text-zinc-100 font-mono">${escapeHtml(data.name)}</h3>
-            ${sourceBadge}
-            ${typeBadge}
-            <span class="text-xs font-mono text-zinc-400 bg-zinc-900 px-2 py-0.5 rounded border border-zinc-800">${data.count.toLocaleString()} rules</span>
-          </div>
-        </div>
-        <button id="modal-preview-close" class="text-zinc-500 hover:text-zinc-200 text-lg leading-none">&times;</button>
-      </div>
-
-      <div class="flex items-center justify-between gap-3 pt-1">
-        <div class="relative flex-1">
-          <svg class="w-3.5 h-3.5 absolute left-2.5 top-2 text-zinc-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"/></svg>
-          <input id="preview-search" type="text" placeholder="Filter rules inside (e.g. .com, 1.1.1)..." class="h-8 w-full pl-8 pr-3 bg-zinc-900 border border-zinc-800 rounded text-xs text-zinc-100 placeholder-zinc-500 focus:outline-none focus:border-zinc-500 font-mono">
-        </div>
-        <div class="flex items-center gap-2">
-          <span id="preview-match-count" class="text-[11px] font-mono text-zinc-500 whitespace-nowrap">${allRules.length.toLocaleString()} total</span>
-          <button id="preview-copy-btn" class="h-8 px-2.5 text-xs font-medium bg-zinc-900 hover:bg-zinc-800 text-zinc-200 rounded border border-zinc-800 transition-colors flex items-center gap-1.5 shadow-sm">
-            <svg class="w-3.5 h-3.5 text-zinc-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z"/></svg>
-            <span id="preview-copy-text">Copy All</span>
-          </button>
-          <button id="preview-download-btn" class="h-8 px-2.5 text-xs font-medium bg-zinc-900 hover:bg-zinc-800 text-zinc-200 rounded border border-zinc-800 transition-colors flex items-center gap-1.5 shadow-sm">
-            <svg class="w-3.5 h-3.5 text-zinc-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"/></svg>
-            .txt
-          </button>
-        </div>
-      </div>
-
-      <div class="flex-1 min-h-[320px] max-h-[55vh] overflow-y-auto border border-zinc-800 rounded-md bg-zinc-950/80 p-3 font-mono text-xs select-all leading-relaxed" id="preview-rules-container">
-        <pre id="preview-rules-pre" class="text-zinc-300 font-mono whitespace-pre">${escapeHtml(allRules.join('\n'))}</pre>
-      </div>
-
-      <div class="flex items-center justify-end pt-2 border-t border-zinc-800/80 text-xs">
-        <button id="preview-close-footer" class="h-8 px-4 rounded-md text-xs font-medium text-zinc-300 hover:text-zinc-100 bg-zinc-900 border border-zinc-800 hover:bg-zinc-800 transition-colors">Close</button>
-      </div>
-    </div>
-  `;
-
-  document.getElementById('modal-preview-close').onclick = closeModal;
-  document.getElementById('preview-close-footer').onclick = closeModal;
-  modal.onclick = closeModal;
-
-  const searchInput = document.getElementById('preview-search');
-  const rulesPre = document.getElementById('preview-rules-pre');
-  const matchCount = document.getElementById('preview-match-count');
-  const copyBtn = document.getElementById('preview-copy-btn');
-  const copyText = document.getElementById('preview-copy-text');
-  const downloadBtn = document.getElementById('preview-download-btn');
-
-  let filterTimeout;
-  searchInput.oninput = (e) => {
-    clearTimeout(filterTimeout);
-    filterTimeout = setTimeout(() => {
-      const term = e.target.value.trim().toLowerCase();
-      if (!term) {
-        filteredRules = allRules;
-        rulesPre.textContent = allRules.join('\n');
-        matchCount.textContent = `${allRules.length.toLocaleString()} total`;
-      } else {
-        filteredRules = allRules.filter(r => r.toLowerCase().includes(term));
-        rulesPre.textContent = filteredRules.join('\n');
-        matchCount.textContent = `${filteredRules.length.toLocaleString()} of ${allRules.length.toLocaleString()}`;
-      }
-    }, 80);
+  const lifetime = new AbortController();
+  const active = () => !lifetime.signal.aborted && dialog.parentNode === modal;
+  const search = el('preview-search'), list = el('preview-rules-pre'), status = el('preview-status');
+  const prev = el('preview-prev'), next = el('preview-next'), copy = el('preview-copy-btn'), download = el('preview-download-btn');
+  let page = null, version = '', pending, timer, requestNumber = 0, downloading = false;
+  const dispose = () => {clearTimeout(timer); pending?.abort(); lifetime.abort(); changes.disconnect();};
+  const changes = new MutationObserver(() => {if (dialog.parentNode !== modal) dispose();});
+  changes.observe(modal, {childList:true});
+  const close = () => {
+    if (!active()) return;
+    dispose();
+    modal.classList.add('hidden'); modal.classList.remove('flex');
+    modal.replaceChildren();
   };
+  modal.onclick = close;
+  el('modal-preview-close').onclick = close;
+  dialog.onkeydown = e => { if (e.key==='Escape') close(); };
 
-  copyBtn.onclick = async () => {
-    let textToCopy = '';
-    if (filteredRules && filteredRules.length > 0) {
-      textToCopy = filteredRules.join('\n');
-    } else if (rulesPre) {
-      textToCopy = rulesPre.textContent || '';
-    }
-
-    if (!textToCopy) {
-      showToast('No rules to copy', 'warning');
-      return;
-    }
-
-    let copied = false;
-    if (navigator.clipboard && window.isSecureContext) {
-      try {
-        await navigator.clipboard.writeText(textToCopy);
-        copied = true;
-      } catch (err) {
-        console.warn('navigator.clipboard.writeText failed:', err);
-      }
-    }
-    if (!copied) {
-      try {
-        const ta = document.createElement('textarea');
-        ta.value = textToCopy;
-        ta.style.position = 'fixed';
-        ta.style.top = '-9999px';
-        ta.style.left = '-9999px';
-        ta.setAttribute('readonly', '');
-        document.body.appendChild(ta);
-        ta.select();
-        ta.setSelectionRange(0, ta.value.length);
-        copied = document.execCommand('copy');
-        document.body.removeChild(ta);
-      } catch (err) {
-        console.warn('execCommand fallback failed:', err);
-      }
-    }
-
-    if (copied) {
-      copyText.textContent = 'Copied!';
-      setTimeout(() => { copyText.textContent = 'Copy All'; }, 2000);
+  function controls(busy) {
+    prev.disabled = busy || !page || page.offset === 0;
+    next.disabled = busy || !page || page.offset + page.rules.length >= page.matched;
+    copy.disabled = busy || !page?.rules.length;
+    download.disabled = busy || downloading || !version;
+  }
+  function showError(err) {
+    if (!active() || err.name === 'AbortError') return;
+    page = null; list.textContent = ''; version = ''; controls(true);
+    const heading = document.createElement('div'), detail = document.createElement('div');
+    heading.textContent = err.status === 409 ? 'Selection is stale' : 'Failed to load rule preview';
+    detail.textContent = err.message;
+    const retry = document.createElement('button');
+    retry.className = 'h-11 px-3 mt-2 rounded bg-zinc-800';
+    if (err.status === 409 && selector.catalog && err.code !== 'source_changed') {
+      retry.id = 'preview-reload-catalog'; retry.textContent = 'Reload catalog';
+      retry.onclick = async () => {
+        retry.disabled = true; await fetchCatalog(false);
+        if (active()) { close(); showToast('Catalog reloaded; select the ruleset again', 'info'); }
+      };
     } else {
-      showToast('Failed to copy to clipboard', 'error');
+      retry.id = 'preview-retry'; retry.textContent = err.status === 409 ? 'Reopen from first page' : 'Retry';
+      retry.onclick = () => openPreviewModal(selector, displayName);
     }
+    status.replaceChildren(heading, detail, retry);
+  }
+  async function load(offset) {
+    const number = ++requestNumber;
+    pending?.abort(); pending = new AbortController();
+    const options = {};
+    if (offset) options.offset = offset;
+    if (search.value.trim()) options.search = search.value.trim();
+    if (version) options.version = version;
+    controls(true); status.textContent = 'Loading rules…';
+    try {
+      const result = await API.previewRule(selector, options, pending.signal);
+      if (!active() || number !== requestNumber) return;
+      page = result; version = result.version;
+      el('preview-summary').textContent = `${result.source === 'inline' ? 'Inline' : result.source === 'local' ? 'Local' : 'Remote'} · ${result.type} · ${result.count.toLocaleString()} rules`;
+      list.textContent = result.rules.join('\n');
+      el('preview-rules-container').scrollTop = 0;
+      status.textContent = result.rules.length
+        ? `${result.offset+1}–${result.offset+result.rules.length} of ${result.matched.toLocaleString()} matches` : 'No matching rules';
+      controls(false);
+    } catch (err) {
+      if (number === requestNumber) showError(err);
+    }
+  }
+  search.oninput = () => {
+    ++requestNumber; pending?.abort(); clearTimeout(timer);
+    list.textContent = ''; controls(true); status.textContent = 'Searching…';
+    timer = setTimeout(() => load(0), 250);
   };
-
-  downloadBtn.onclick = () => {
-    const blob = new Blob([filteredRules.join('\n')], { type: 'text/plain;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${data.name || 'ruleset'}.txt`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
+  prev.onclick = () => {if (page) load(Math.max(0,page.offset-page.limit));};
+  next.onclick = () => {if (page) load(page.offset+page.limit);};
+  copy.onclick = async () => {
+    if (!page?.rules.length) return;
+    const text = page.rules.join('\n');
+    try {
+      if (navigator.clipboard && window.isSecureContext) await navigator.clipboard.writeText(text);
+      else {
+        const input = document.createElement('textarea');input.value=text;dialog.append(input);
+        try { input.select();if (!document.execCommand('copy')) throw new Error('Clipboard unavailable'); }
+        finally { input.remove(); }
+      }
+      if (active()) showToast('Copied this page','success');
+    } catch { if (active()) showToast('Could not copy this page','error'); }
   };
+  download.onclick = async () => {
+    if (!version || downloading) return;
+    downloading = true; download.disabled = true;
+    const pinned = version;
+    try {
+      const name = 'miru-rules.txt';
+      const handle = window.showSaveFilePicker
+        ? await window.showSaveFilePicker({suggestedName:name,types:[{description:'Rules list',accept:{'text/plain':['.txt']}}]}) : null;
+      if (!active()) return;
+      const response = await API.exportRule(selector, pinned, lifetime.signal);
+      if (handle) {
+        const output = await handle.createWritable();
+        await response.body.pipeTo(output,{signal:lifetime.signal});
+      } else {
+        // Browsers without streaming file handles download one bounded blob;
+        // it is never converted to a string or inserted into the page.
+        const blob = await response.blob();
+        if (!active()) return;
+        const url = URL.createObjectURL(blob), a = document.createElement('a');
+        a.href = url; a.download = name; document.body.append(a); a.click(); a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 30000);
+      }
+    } catch (err) {
+      if (err.status === 409) showError(err);
+      else if (active() && err.name!=='AbortError') showToast(err.message || 'Download failed','error');
+    } finally { downloading = false; if (active()) download.disabled = !version; }
+  };
+  await load(0);
 }
 
 document.getElementById('btn-reload-mihomo').addEventListener('click', async () => {
+  const scope=viewScope();
   const icon = document.getElementById('reload-icon');
   const btn=document.getElementById("btn-reload-mihomo");btn.disabled=true;
   icon.classList.add('spin');
@@ -3385,7 +3725,7 @@ document.getElementById('btn-reload-mihomo').addEventListener('click', async () 
     const data = await API.reloadMihomo();
     if (data.status === 'ok') {
       showToast(state.local?.mode==='nikki'?'Nikki restarted':'Mihomo reloaded', 'success');
-      await fetchLocal(); render();
+      await refreshAfterWrite(scope);
     } else {
       showToast(data.error || 'Hot-reload failed', 'error');
     }
@@ -3403,6 +3743,7 @@ document.getElementById('card-mihomo-status')?.addEventListener('click', () => {
 });
 
 async function toggleGlobalQUIC() {
+  const scope=viewScope();
   const current = state.local && !!state.local.global_quic_blocked;
   const next = !current;
   const btn = document.getElementById('btn-toggle-quic');
@@ -3411,7 +3752,7 @@ async function toggleGlobalQUIC() {
     const res = await API.toggleGlobalQuic(next);
     if (res.status === 'ok') {
       showToast(next ? 'Global QUIC blocked (all UDP 443 rejected)' : 'Global QUIC block disabled', next ? 'warning' : 'info');
-      await fetchLocal();
+      await refreshAfterWrite(scope);
     } else {
       showToast(res.error || 'Failed to toggle global QUIC', 'error');
     }
@@ -3420,12 +3761,19 @@ async function toggleGlobalQUIC() {
   } finally {
     btn.disabled = false;
   }
-  render();
 }
 
 async function init() {
+  installDialogKeyboard();
+  document.getElementById('retry-local-read').onclick=async()=>{
+    const scope=viewScope();
+    if(!await fetchLocal() || !ownsView(scope)) return;
+    if(state.currentTab==='catalog') await fetchCatalog(false);
+    else render();
+  };
+  const start=state.viewGeneration;
   await fetchLocal();
-  setTab('routes');
+  if(start===state.viewGeneration) setTab(state.nav);else if(!activeDialog()) render();
   setInterval(pingMihomoStatus, 15000);
 }
 

@@ -59,6 +59,10 @@ func TestAdminPolicyOnCatalogRefreshAndPreview(t *testing.T) {
 		wantStatus                           int
 		wantCalls                            int32
 	}{
+		{"provider update unauthenticated", http.MethodPost, "/api/providers/refresh", "", "", http.StatusUnauthorized, 0},
+		{"provider update without origin", http.MethodPost, "/api/providers/refresh", "", "fixture", http.StatusForbidden, 0},
+		{"provider update with foreign origin", http.MethodPost, "/api/providers/refresh", "http://other.invalid", "fixture", http.StatusForbidden, 0},
+		{"provider update with trusted origin and no selector", http.MethodPost, "/api/providers/refresh", "http://127.0.0.1:8787", "fixture", http.StatusBadRequest, 0},
 		{"refresh unauthenticated", http.MethodPost, "/api/catalog/refresh", "", "", http.StatusUnauthorized, 0},
 		{"refresh without origin", http.MethodPost, "/api/catalog/refresh", "", "fixture", http.StatusForbidden, 0},
 		{"refresh with trusted origin", http.MethodPost, "/api/catalog/refresh", "http://127.0.0.1:8787", "fixture", http.StatusOK, 1},

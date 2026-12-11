@@ -1,0 +1,6 @@
+## Decisions
+
+1. `POST /api/providers/refresh` receives only `kind` and `name`. Validate against the same immutable config publication as the controller origin/secret; escape exactly one path segment, never follow redirects, never return upstream bodies. The normal authentication and trusted Origin middleware covers the route. An optional view revision rejects stale selections.
+2. Bound duration, body size and simultaneous updates. A short in-flight registry isolates names by kind, and runtime updates do not interleave with configuration apply/reload. A manually edited source during an operation cannot be presented as confirmed for the new configuration.
+3. Pinned Mihomo v1.19.32 returns 204 for the provider PUT. For rule providers it exposes only a collection GET, filtered locally to the exact selected rule; proxy providers support an individual GET. Report selected counts/time, not source URLs, node names or raw errors. An old controller update timestamp is valid after a content-not-modified result; do not claim new content.
+4. Use per-provider row feedback; no global config/apply indicator, blanket browser rerender, automatic retry or hidden-tab fetch. Catalog refresh remains a different operation.

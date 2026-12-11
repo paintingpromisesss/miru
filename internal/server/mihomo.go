@@ -1,7 +1,6 @@
 package server
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -10,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strings"
 	"time"
 )
 
@@ -20,17 +20,10 @@ type MihomoStatus struct {
 	Error   string `json:"error,omitempty"`
 }
 
-func (s *Server) ReloadMihomo() error {
-	if s.apply != nil {
-		if err := s.apply(); err != nil {
-			return fmt.Errorf("apply failed")
-		}
-		return nil
-	}
-	if s.mode == "nikki" {
-		return s.restartNikki()
-	}
-	url := fmt.Sprintf("%s/configs?force=true", s.mihomoAPI)
+const applyTimeout = 65 * time.Second
+
+func (s *Server) reloadStandalone(ctx context.Context) error {
+	connection := s.operationConnection(ctx)
 
 	payload := map[string]interface{}{
 		"path":  s.configPath,
@@ -43,51 +36,35 @@ func (s *Server) ReloadMihomo() error {
 
 	var lastErr error
 	for attempt := 1; attempt <= 3; attempt++ {
-		req, err := http.NewRequest(http.MethodPut, url, bytes.NewReader(bodyBytes))
+		req, err := connection.request(ctx, http.MethodPut, "/configs?force=true", strings.NewReader(string(bodyBytes)))
 		if err != nil {
 			return fmt.Errorf("cannot create controller reload request")
 		}
 
 		req.Header.Set("Content-Type", "application/json")
-		if secret := s.controllerSecret(); secret != "" {
-			req.Header.Set("Authorization", "Bearer "+secret)
-		}
-
-		resp, err := s.httpClient.Do(req)
+		resp, err := s.controllerDo(req)
 		if err != nil {
 			lastErr = fmt.Errorf("Mihomo controller reload request failed")
-			time.Sleep(300 * time.Millisecond)
-			continue
+		} else {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			resp.Body.Close()
+
+			if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusNoContent {
+				log.Printf("[Mihomo] Controller acknowledged reload")
+				return nil
+			}
+
+			lastErr = fmt.Errorf("Mihomo controller returned HTTP %d", resp.StatusCode)
 		}
-
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		resp.Body.Close()
-
-		if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusNoContent {
-			log.Printf("[Mihomo] Controller acknowledged reload")
-			return nil
+		if attempt < 3 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(300 * time.Millisecond):
+			}
 		}
-
-		lastErr = fmt.Errorf("Mihomo controller returned HTTP %d", resp.StatusCode)
-		time.Sleep(300 * time.Millisecond)
 	}
-
 	return lastErr
-}
-
-func (s *Server) controllerSecret() string {
-	if s.mihomoSecret == "" && s.editor != nil {
-		return s.editor.GetSecret()
-	}
-	return s.mihomoSecret
-}
-
-// requestControllerSecret captures the only configuration input status needs
-// under the narrow transaction lock, before any controller I/O.
-func (s *Server) requestControllerSecret() string {
-	s.txMu.Lock()
-	defer s.txMu.Unlock()
-	return s.controllerSecret()
 }
 
 // controllerAPIOrigin returns only the scheme and authority so read responses
@@ -101,16 +78,32 @@ func controllerAPIOrigin(raw string) string {
 }
 
 func (s *Server) CheckMihomo(ctx context.Context) MihomoStatus {
-	return s.checkMihomo(ctx, s.controllerSecret())
+	snap := s.published.Load()
+	// A status poll never inspects the editable YAML. Nikki's independently
+	// generated run file may appear or be replaced without an admin request.
+	if s.mode == "nikki" && s.effectivePath != "" {
+		f, e := optionalStat(s.effectivePath)
+		if e != nil {
+			return MihomoStatus{Error: "Cannot read controller configuration"}
+		}
+		if snap == nil || !sameGeneration(snap.effective, f) {
+			var err error
+			snap, err = s.readSnapshot()
+			if err != nil {
+				return MihomoStatus{Error: "Cannot read controller configuration"}
+			}
+		}
+	}
+	return s.checkMihomo(ctx, s.connectionFor(snap))
 }
 
-func (s *Server) checkMihomo(ctx context.Context, secret string) MihomoStatus {
+func (s *Server) checkMihomo(ctx context.Context, c controllerConnection) MihomoStatus {
 	status := MihomoStatus{
 		Alive: false,
-		API:   controllerAPIOrigin(s.mihomoAPI),
+		API:   controllerAPIOrigin(c.origin),
 	}
 
-	if s.mihomoAPI == "" {
+	if c.origin == "" {
 		status.Error = "Mihomo API URL is not configured"
 		return status
 	}
@@ -118,18 +111,13 @@ func (s *Server) checkMihomo(ctx context.Context, secret string) MihomoStatus {
 	pingCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 	defer cancel()
 
-	url := s.mihomoAPI + "/version"
-	req, err := http.NewRequestWithContext(pingCtx, http.MethodGet, url, nil)
+	req, err := c.request(pingCtx, http.MethodGet, "/version", nil)
 	if err != nil {
 		status.Error = "Invalid Mihomo API URL"
 		return status
 	}
 
-	if secret != "" {
-		req.Header.Set("Authorization", "Bearer "+secret)
-	}
-
-	resp, err := s.httpClient.Do(req)
+	resp, err := s.controllerDo(req)
 	if err != nil {
 		status.Error = "Unreachable"
 		return status
@@ -156,8 +144,7 @@ func (s *Server) checkMihomo(ctx context.Context, secret string) MihomoStatus {
 		return status
 	}
 
-	status.Alive = true
-	status.Version = "Connected"
+	status.Error = "Invalid Mihomo version response"
 	return status
 }
 
@@ -166,32 +153,52 @@ func (s *Server) handleReload(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "POST only")
 		return
 	}
+	op := operationFrom(r.Context())
+	if s.mode == "nikki" {
+		op.selection("nikki_restart", "manual_request")
+	} else {
+		op.selection("standalone_reload", "manual_request")
+	}
+	op.step("preflight")
 	if err := s.preflightNikki(r.Context()); err != nil {
+		op.failure("uci_conflict")
 		writeError(w, http.StatusConflict, err.Error())
 		return
 	}
 
+	op.step("revision")
 	data, err := os.ReadFile(s.configPath)
 	if err != nil {
+		op.failure("source_unavailable")
 		writeError(w, http.StatusInternalServerError, "Cannot read configuration for reload")
 		return
 	}
+	op.revisionBytes(data)
+	op.step("validate")
 	cfg, err := readProviderConfig(data, s.mode)
 	if err != nil {
+		op.failure("invalid_profile")
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if s.mode == "nikki" && s.editor != nil {
-		if err := s.editor.ReloadFromDisk(); err != nil {
-			writeError(w, http.StatusInternalServerError, "Cannot read Nikki configuration for reload")
-			return
-		}
+	if err := verifyCurrentFile(s.configPath, data); err != nil {
+		op.failAt("revision", "revision_conflict")
+		revisionConflict(w)
+		return
 	}
 	cfg.references = nil
-	if err := s.applyAndConfirm(providerChecks(providerConfig{}, cfg)); err != nil {
+	checks := providerChecks(providerConfig{}, cfg)
+	if err := s.applyAndConfirmRevision(checks, nil, data, op); err != nil {
+		setApplyFailure(w.Header(), err)
 		writeError(w, http.StatusBadGateway, fmt.Sprintf("Mihomo reload failed: %v", err))
 		return
 	}
+	if err := verifyCurrentFile(s.configPath, data); err != nil {
+		op.failAt("revision", "revision_conflict")
+		revisionConflict(w)
+		return
+	}
+	setApplyEvidence(w.Header(), len(checks))
 
 	writeJSON(w, http.StatusOK, SuccessResponse{
 		Status:  "ok",
@@ -200,18 +207,28 @@ func (s *Server) handleReload(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleMihomoStatus(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		writeError(w, http.StatusMethodNotAllowed, "Method not allowed")
 		return
 	}
-	status := s.checkMihomo(r.Context(), s.requestControllerSecret())
+	if r.Method == http.MethodHead {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(200)
+		return
+	}
+	status := s.CheckMihomo(r.Context())
 	writeJSON(w, http.StatusOK, status)
 }
 
 func (s *Server) handleGlobalQuic(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodGet {
+	if r.Method == http.MethodGet || r.Method == http.MethodHead {
+		snap, err := s.readSnapshot()
+		if err != nil {
+			writeError(w, 500, "Cannot read configuration")
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]interface{}{
-			"global_quic_blocked": s.editor.HasGlobalQuicRule(),
+			"global_quic_blocked": snap.global,
 		})
 		return
 	}

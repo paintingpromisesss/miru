@@ -32,7 +32,7 @@ func newRuleCacheServer(t *testing.T, configText, rulesDir string, apply func() 
 	}
 	s := New(Config{Editor: editor, ConfigPath: configPath, RulesDir: rulesDir, Apply: apply})
 	mux := http.NewServeMux()
-	s.RegisterRoutes(mux)
+	registerCurrentClientRoutes(s, mux)
 	return s, mux, configPath, rulesDir
 }
 

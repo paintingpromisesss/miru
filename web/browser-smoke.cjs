@@ -8,12 +8,16 @@ const html=fs.readFileSync('web/index.html','utf8')
 const secretRuleUrl='https://example.org/rule?token=fixture-rule-secret';
 const secretProxyUrl='https://example.org/proxy?token=fixture-proxy-secret';
 const secretHealthUrl='https://example.org/health?token=fixture-health-secret';
-const provider={name:'spotify-domain',type:'http',url_configured:true,url:secretRuleUrl,behavior:'domain',format:'mrs',path:'./ruleset/spotify-domain.mrs'};
+const provider={name:'spotify-domain',type:'http',url_configured:true,url:secretRuleUrl,behavior:'domain',format:'mrs',cache_exists:true,cache_size:123,path:'./ruleset/spotify-domain.mrs'};
 const weirdName='sub<span data-miru-fixture>&"\'';
 const weirdProvider={name:weirdName,type:'http',url_configured:true,url:secretProxyUrl,path:'./proxy_providers/weird.yaml',interval:3600,filter:'HK|SG',health_check:{enable:true,url_configured:true,url:secretHealthUrl,interval:300,timeout:5000,lazy:true,expected_status:'200/204'}};
 let installed=true, routed=true, lastProviderBody=null, lastRuleBody=null, lastAddBody=null, lastDomainBody=null, globalQuic=false;
 let lastPreviewBody=null, lastPreviewOrigin='', previewStale=false, previewRequests=0, previewGets=0;
+const previewRows=['+.fixture.example', ...Array.from({length:500},(_,i)=>'page-row-'+i), 'beyond-first-page.example'];
+let lastExportBody=null, releaseHeldPreview;
+let previewWasHeld; const heldPreviewStarted = new Promise(resolve => { previewWasHeld=resolve; });
 let catalogGets=0, catalogRefreshes=0, catalogLegacyFlags=0, lastRefreshOrigin='';
+let configRevision='"fixture-1"', conflictDelete=false, conflictingDeletes=0, rejectedRuleRequest=null;
 let reloadFailure=false, reloads=0;
 const fallback={name:'Ordered fallback',type:'fallback',proxies:['VPN','DIRECT'],use:['subscription','offline'],lazy:true};
 const relay={name:'Old chain',type:'relay',proxies:['VPN','unlisted','DIRECT']};
@@ -26,8 +30,8 @@ const extraRules=[
  'DOMAIN,exact.example.org,DIRECT',
  'DOMAIN-SUFFIX,example.org,DIRECT',
 ];
-const local=()=>({mode:'nikki',config_path:'/etc/nikki/mixin.yaml',rules_dir:'/etc/nikki/run/ruleset',rules:[...(routed?['RULE-SET,spotify-domain,VPN-NON-RU']:[]),...extraRules,'MATCH,DIRECT'],rule_providers:installed?[provider]:[],proxy_group_entries:[{name:'VPN-NON-RU',type:'url-test',include_all_proxies:true},fallback,relay],proxy_groups:['VPN-NON-RU','DIRECT','REJECT'],routing_targets:['VPN-NON-RU','DIRECT','REJECT'],discovered_proxies:['DIRECT','REJECT','VPN'],proxy_providers:[weirdProvider,{name:'subscription',type:'http',url_configured:true}],disk_files:[{name:'spotify-domain.mrs',size:123}],global_quic_blocked:globalQuic,mihomo_status:{alive:true,version:'v1.19.32'}});
-const catalog=()=>({items:[{id:'g1.item',name:provider.name,category:'tachyon',path:'spotify-domain.mrs',behavior:'domain',format:'mrs',registered:installed,provider_name:installed?provider.name:'',applied:routed,applied_name:routed?provider.name:'',downloaded:true,rule_count:25}],count:1,catalog_id:'default',loaded_at:'2026-12-03 12:00:00',warning:''});
+const local=()=>({revision:configRevision,rules_positional:true,mode:'nikki',config_path:'/etc/nikki/mixin.yaml',rules_dir:'/etc/nikki/run/ruleset',rules:[...(routed?['RULE-SET,spotify-domain,VPN-NON-RU']:[]),...extraRules,'MATCH,DIRECT'],rule_providers:installed?[provider]:[],proxy_group_entries:[{name:'VPN-NON-RU',type:'url-test',include_all_proxies:true},fallback,relay],proxy_groups:['VPN-NON-RU','DIRECT','REJECT'],routing_targets:['VPN-NON-RU','DIRECT','REJECT'],discovered_proxies:['DIRECT','REJECT','VPN'],proxy_providers:[weirdProvider,{name:'subscription',type:'http',url_configured:true}],disk_files:[{name:'spotify-domain.mrs',size:123}],global_quic_blocked:globalQuic,mihomo_status:{alive:true,version:'v1.19.32'}});
+const catalog=()=>({items:[{id:'g1.item',name:provider.name,category:'tachyon',path:'spotify-domain.mrs',behavior:'domain',format:'mrs',registered:installed,provider_name:installed?provider.name:'',applied:routed,applied_name:routed?provider.name:'',downloaded:installed,disk_size:123,comparison:"unknown",rule_count:25}],count:1,catalog_id:'default',loaded_at:'2026-12-03 12:00:00',warning:''});
 const auth='Basic '+Buffer.from('miru:test').toString('base64');
 const server=http.createServer((req,res)=>{
  const url=new URL(req.url,'http://localhost');
@@ -48,21 +52,47 @@ const server=http.createServer((req,res)=>{
    return res.end(JSON.stringify(catalog()));
  }
  if(p==='/api/mihomo/status')return res.end(JSON.stringify(local().mihomo_status));
+ if(p==='/api/operations/fixture-operation') return res.end(JSON.stringify({operation:{id:'fixture-operation',method:'nikki_restart',reason:'manual_request',stage:'complete',status:'failed',elapsed_ms:24,providers:'unconfirmed',fallback:'not_needed',rollback:'not_needed',first_failure:{stage:'providers',code:'provider_unready'},events:[{event:'stage_end',stage:'controller',duration_ms:3},{event:'failure',stage:'providers',value:'provider_unready'}]}}));
  if(p==='/api/reload'&&req.method==='POST'){
    reloads++;
+   res.setHeader('X-Miru-Operation','fixture-operation');
+   res.setHeader('X-Miru-Saved','yes');res.setHeader('X-Miru-Core','confirmed');res.setHeader('X-Miru-Providers',reloadFailure?'unconfirmed':'ready');
    if(reloadFailure){res.statusCode=502;return res.end(JSON.stringify({error:'Mihomo reload failed: apply unconfirmed: Mihomo could not confirm provider state for rules/"spotify-domain"'}));}
    return res.end('{"status":"ok","message":"Mihomo configuration reloaded successfully"}');
  }
- if(p==='/api/raw-rules'&&req.method==='DELETE'){routed=false;return res.end('{"status":"ok"}');}
+ if(p==='/api/raw-rules'&&req.method==='DELETE'){
+   if(conflictDelete){
+     conflictingDeletes++;
+     rejectedRuleRequest={revision:req.headers['if-match'],rule:req.headers['x-miru-expected-rule']};
+     res.statusCode=409;
+     res.setHeader('X-Miru-Conflict','revision');
+     return res.end('{"error":"stale rule"}');
+   }
+   routed=false;return res.end('{"status":"ok"}');}
  if(p==='/api/domains'&&req.method==='POST'){
    let body='';req.on('data',c=>body+=c);req.on('end',()=>{lastDomainBody=JSON.parse(body);res.end('{"status":"ok"}');});return;
+ }
+ if(p==='/api/rules/preview/export'){
+   assert.equal(req.method,'POST');
+   let body='';req.on('data',c=>body+=c);req.on('end',()=>{
+     lastExportBody=JSON.parse(body);
+     res.setHeader('Content-Type','text/plain; charset=utf-8');
+     res.setHeader('Content-Disposition','attachment; filename="miru-rules.txt"');
+     res.end(previewRows.join('\n')+'\n');
+   });return;
  }
  if(p==='/api/rules/preview'){
    if(req.method!=='POST'){previewGets++;res.statusCode=405;return res.end('{"error":"POST only"}');}
    let body='';req.on('data',c=>body+=c);req.on('end',()=>{
      lastPreviewBody=JSON.parse(body);lastPreviewOrigin=req.headers.origin||'';previewRequests++;
+     if(lastPreviewBody.search==='hold-request') {
+       releaseHeldPreview=()=>res.end(JSON.stringify({name:'old',rules:['late rule'],count:1,matched:1,offset:0,limit:500,version:'v'.repeat(64)}));
+       previewWasHeld();return;
+     }
      if(previewStale){previewStale=false;res.statusCode=409;return res.end('{"error":"Catalog selection is stale; reload the catalog"}');}
-     res.end(JSON.stringify({name:lastPreviewBody.provider||'spotify-domain',source:lastPreviewBody.provider?'local':'remote',type:'domain',count:2,rules:['+.fixture.example','+.second.example']}));
+     const rows=previewRows.filter(line=>line.toLowerCase().includes((lastPreviewBody.search||'').toLowerCase()));
+     const offset=lastPreviewBody.offset||0,limit=500;
+     res.end(JSON.stringify({name:lastPreviewBody.provider||'spotify-domain',source:lastPreviewBody.provider?'local':'remote',type:'domain',count:previewRows.length,matched:rows.length,version:'v'.repeat(64),offset,limit,rules:rows.slice(offset,offset+limit)}));
    });return;
  }
  if(p==='/api/rules'&&req.method==='POST'){
@@ -100,8 +130,30 @@ const server=http.createServer((req,res)=>{
  assert.deepEqual(lastPreviewBody,{provider:'spotify-domain'});
  assert.equal(lastPreviewOrigin,base);
  await page.getByText('+.fixture.example').waitFor();
+ assert.equal((await page.locator('#preview-rules-pre').textContent()).split('\n').length,500);
+ await page.locator('#preview-next').click();
+ await page.waitForFunction(()=>document.querySelector('#preview-rules-pre')?.textContent.endsWith('beyond-first-page.example'));
+ assert.equal(lastPreviewBody.version,'v'.repeat(64));
+ await page.locator('#preview-search').fill('beyond-first-page');
+ await page.getByText('beyond-first-page.example',{exact:true}).waitFor();
+ assert.equal(lastPreviewBody.search,'beyond-first-page');
+ assert.equal(await page.locator('#preview-next').isDisabled(),true);
+ await page.evaluate(()=>Object.defineProperty(window,'showSaveFilePicker',{configurable:true,value:undefined}));
+ const downloadPromise=page.waitForEvent('download');
+ await page.locator('#preview-download-btn').click();
+ const download=await downloadPromise;
+ assert.ok(download.suggestedFilename().endsWith('.txt'));
+ assert.equal(fs.readFileSync(await download.path(),'utf8'),previewRows.join('\n')+'\n');
+ assert.equal(lastExportBody.version,'v'.repeat(64));
+ assert.equal(Object.hasOwn(lastExportBody,'search'),false);
+ // A response which outlives its dialog must not overwrite the next action.
+ const abandoned = page.waitForEvent('requestfailed',{predicate:req=>req.url().endsWith('/api/rules/preview')&&req.postDataJSON()?.search==='hold-request',timeout:8000});
+ await page.locator('#preview-search').fill('hold-request');
+ await Promise.race([heldPreviewStarted,new Promise((_,reject)=>setTimeout(()=>reject(new Error('held search never reached server')),4000).unref())]);
  await page.locator('#modal-preview-close').click();
  await page.getByRole('button',{name:'Remove route',exact:true}).first().click();
+ releaseHeldPreview(); await abandoned;
+ assert.equal(await page.locator('#preview-rules-pre').count(),0);
  await page.locator('#modal-del-raw-confirm').click();
  await page.locator('#modal-container').waitFor({state:'hidden'});
  await page.locator('#route-domains').click();
@@ -118,8 +170,10 @@ const server=http.createServer((req,res)=>{
  await page.locator('#modal-container').waitFor({state:'hidden'});
  await page.getByRole('button',{name:/^Rulesets/}).click();
  await page.locator('tbody').getByText('Not routed',{exact:true}).waitFor();
+ assert.match(await page.locator('tbody tr').filter({hasText:'spotify-domain'}).innerText(),/Cached.*123 B/);
  await page.getByRole('button',{name:'Browse catalog',exact:true}).click();
  await page.locator('#cat-tbody').getByText('Installed · unused',{exact:true}).waitFor();
+ assert.match(await page.locator('#cat-tbody').innerText(),/Version unknown/i);
  const refreshResponse=page.waitForResponse(r=>r.url().includes('/api/catalog/refresh')&&r.request().method()==='POST');
  await page.locator('#cat-refresh-btn').click();
  assert.equal((await refreshResponse).status(),200);
@@ -319,6 +373,20 @@ const server=http.createServer((req,res)=>{
  await rawTab.click();
  assert.equal(await rawInput.inputValue(),'DOMAIN,draft.example.org,REJECT');
  await cancelRaw();
+ await page.locator('[data-delete-raw-rule="1"]').click();
+ configRevision='"fixture-2"'; // another client changes the source while the dialog is open
+ conflictDelete=true;
+ const refreshed=page.waitForResponse(r=>r.url().endsWith('/api/local')&&r.request().method()==='GET');
+ await page.locator('#modal-del-raw-confirm').click();
+ assert.equal((await refreshed).status(),200);
+ await page.getByText('Configuration changed. Review the current rules and repeat your edit.',{exact:true}).waitFor();
+ assert.equal(conflictingDeletes,1);
+ assert.equal(rejectedRuleRequest.revision,'"fixture-1"');
+ assert.equal(decodeURIComponent(rejectedRuleRequest.rule),extraRules[0]);
+ assert.equal(await page.locator('#modal-container').isVisible(),false);
+ const refreshedRevision=await page.evaluate(()=>state.local.revision);
+ assert.equal(refreshedRevision,'"fixture-2"');
+ conflictDelete=false;
  reloadFailure=true;
  const failedReload=page.waitForResponse(r=>r.url().endsWith('/api/reload')&&r.request().method()==='POST');
  const liveness=page.waitForResponse(r=>r.url().endsWith('/api/mihomo/status')&&r.request().method()==='GET');
@@ -330,10 +398,19 @@ const server=http.createServer((req,res)=>{
  await page.getByText('Controller reachable',{exact:true}).waitFor();
  const reloadToast=await page.locator('#toast-container > div').last().innerText();
  assert.match(reloadToast,/apply unconfirmed/);
+ assert.match(await page.locator('#apply-evidence').innerText(),/Candidate saved · Core confirmed · Providers unconfirmed/);
+ await page.locator('#apply-diagnostics summary').click();
+ await page.locator('#diagnostic-overview').getByText(/fixture-operation.*First failure: providers/).waitFor();
+ assert.match(await page.locator('#diagnostic-stages').innerText(),/controller: 3 ms/);
  assert.equal(/restarted|reloaded|applied successfully/i.test(reloadToast),false);
+ await require('./route-editor-smoke.cjs')(context,base);
  assert.equal(previewGets,0);
+ await require('./catalog-cache-smoke.cjs')(page,base,catalog);
+ await require('./provider-refresh-smoke.cjs')(page,base,local);
+ await require('./group-forms-smoke.cjs')(page,base,local);
  assert.deepEqual(errors,[]);assert.deepEqual(external,[]);
  console.log('Browser login, POST refresh, selector previews, stale reload, secret-free provider edits, groups and raw rules passed');
  console.log('Unconfirmed apply kept its error through a successful controller liveness poll');
+ await require('./mobile-smoke.cjs')(browser);
  }finally{if(browser)await browser.close();server.close();}
 })().catch(e=>{console.error(e);process.exitCode=1;});

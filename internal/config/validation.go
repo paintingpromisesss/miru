@@ -6,6 +6,8 @@ import (
 	"strings"
 
 	"miru/internal/urlpolicy"
+
+	"github.com/dlclark/regexp2"
 )
 
 // ValidateProviderName applies the shared name rules for both provider kinds.
@@ -73,6 +75,22 @@ func parseStatusCode(value string) (int, error) {
 	return n, nil
 }
 
+// Mihomo v1.19.32's groupbase and provider parser both compile each
+// backtick-separated segment with regexp2.None. Compile only; never run it.
+func validateMihomoFilter(field, value string) error {
+	if value == "" {
+		return nil
+	}
+	segment := 0
+	for pattern := range strings.SplitSeq(value, "`") {
+		segment++
+		if _, err := regexp2.Compile(pattern, regexp2.None); err != nil {
+			return fmt.Errorf("invalid %s regex in segment %d", field, segment)
+		}
+	}
+	return nil
+}
+
 // ValidateProxyProvider checks a complete proxy-provider record, including
 // values merged from an existing record for PUT.
 func ValidateProxyProvider(entry ProxyProviderEntry) error {
@@ -98,6 +116,12 @@ func ValidateProxyProvider(entry ProxyProviderEntry) error {
 	}
 	if entry.Interval < 0 {
 		return fmt.Errorf("proxy-provider interval cannot be negative")
+	}
+	if err := validateMihomoFilter("filter", entry.Filter); err != nil {
+		return err
+	}
+	if err := validateMihomoFilter("exclude-filter", entry.ExcludeFilter); err != nil {
+		return err
 	}
 	if entry.HealthCheck != nil {
 		if err := ValidateExpectedStatus(entry.HealthCheck.ExpectedStatus); err != nil {

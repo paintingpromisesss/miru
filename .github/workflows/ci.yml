@@ -22,15 +22,48 @@ jobs:
           node-version-file: web/package.json
           cache: npm
           cache-dependency-path: web/package-lock.json
+      - run: go mod download
+      - run: npm --prefix web ci --ignore-scripts --no-audit --no-fund
+      - run: web/node_modules/.bin/playwright install --with-deps chromium
       - run: node web/check-ui.cjs
       - run: sh -n scripts/install.sh && sh -n scripts/miru.init
-      - run: go test -count=1 -cover ./...
-      - run: go vet ./...
-      - name: Build Linux binaries
+      - name: Offline Go regression and static analysis
+        env:
+          GOPROXY: 'off'
+          GOSUMDB: 'off'
         run: |
-          make build-linux
-          test "$(./miru-linux-amd64 -version)" = "$(cat VERSION)"
+          go test -short -race -count=1 -cover ./...
+          go vet ./...
+      - name: Offline Chromium fixture
+        run: node web/browser-smoke.cjs
+  build-linux:
+    name: Release build (${{ matrix.arch }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64, arm, mips, mipsle]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version-file: web/package.json
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Build and verify Linux binary
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          make "build-linux-$ARCH"
+          test -s "miru-linux-$ARCH"
+          if [ "$ARCH" = amd64 ]; then
+            test "$(./miru-linux-amd64 -version)" = "$(cat VERSION)"
+          fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: matrix.arch == 'arm64'
         with:
           name: miru-linux-arm64-test
           path: miru-linux-arm64

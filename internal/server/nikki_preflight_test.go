@@ -92,7 +92,7 @@ func TestNikkiPreflight(t *testing.T) {
 				return nil
 			}})
 			mux := http.NewServeMux()
-			s.RegisterRoutes(mux)
+			registerCurrentClientRoutes(s, mux)
 			for _, r := range []*http.Request{
 				httptest.NewRequest(http.MethodDelete, "/api/rules?name=example&delete_file=true", nil),
 				httptest.NewRequest(http.MethodPost, "/api/reload", nil),
@@ -106,6 +106,13 @@ func TestNikkiPreflight(t *testing.T) {
 				} else if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), tc.reject) || strings.Contains(w.Body.String(), sensitive) {
 					t.Fatalf("%s: expected redacted preflight conflict for %q, got %d: %s", r.URL.Path, tc.reject, w.Code, w.Body)
 				}
+				if tc.reject != "" {
+					op := s.traces.lookup(w.Header().Get("X-Miru-Operation"))
+					if op == nil || op.snapshot().FirstFailure == nil || op.snapshot().FirstFailure.Code != "uci_conflict" {
+						t.Fatalf("missing UCI diagnostic for %s", r.URL.Path)
+					}
+				}
+
 			}
 			if tc.reject == "" {
 				if applies != 2 {

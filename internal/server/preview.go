@@ -9,16 +9,19 @@ import (
 	"strings"
 
 	"miru/internal/config"
-	"miru/internal/mrs"
 	"miru/internal/urlpolicy"
 )
 
 type RulePreviewResponse struct {
-	Name   string   `json:"name"`
-	Source string   `json:"source"` // "local" or "remote"
-	Type   string   `json:"type"`   // "domain", "ipcidr", "classical"
-	Count  int      `json:"count"`
-	Rules  []string `json:"rules"`
+	Name    string   `json:"name"`
+	Source  string   `json:"source"` // "local", "remote", or "inline"
+	Type    string   `json:"type"`   // "domain", "ipcidr", "classical"
+	Count   int      `json:"count"`
+	Rules   []string `json:"rules"`
+	Matched int      `json:"matched"`
+	Offset  int      `json:"offset"`
+	Limit   int      `json:"limit"`
+	Version string   `json:"version"`
 }
 
 type RulePreviewRequest struct {
@@ -27,12 +30,28 @@ type RulePreviewRequest struct {
 	Provider string `json:"provider"`
 	URL      string `json:"url"`
 	Path     string `json:"path"`
+	Search   string `json:"search,omitempty"`
+	Offset   int    `json:"offset,omitempty"`
+	Limit    int    `json:"limit,omitempty"`
+	Version  string `json:"version,omitempty"`
 }
 
 func (s *Server) handleRulePreview(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", "POST")
 		writeError(w, http.StatusMethodNotAllowed, "POST only")
+		return
+	}
+
+	if r.Context().Err() != nil {
+		return
+	}
+	select {
+	case s.previewSlots <- struct{}{}:
+		defer func() { <-s.previewSlots }()
+	default:
+		w.Header().Set("Retry-After", "1")
+		writeError(w, http.StatusTooManyRequests, "Too many concurrent previews")
 		return
 	}
 
@@ -61,6 +80,16 @@ func (s *Server) handleRulePreview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	export := r.URL.Path == "/api/rules/preview/export"
+	if req.Offset < 0 || req.Limit < 0 || len(req.Search) > 256 || len(req.Version) > 64 || req.Offset > 0 && req.Version == "" {
+		writeError(w, http.StatusBadRequest, "Invalid page, search, or missing source version")
+		return
+	}
+	if export && (req.Offset != 0 || req.Limit != 0 || req.Search != "") {
+		writeError(w, http.StatusBadRequest, "Export takes a source selector and optional version, not a page or filter")
+		return
+	}
+	var formatHint, binding string
 	var data []byte
 	var source, name, rawURL string
 	var declaredMRS bool
@@ -76,6 +105,14 @@ func (s *Server) handleRulePreview(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "Unknown rule-provider selection")
 			return
 		}
+		if provider.Type == "inline" {
+			serveRulesetResult(w, r, req, previewSource{rows: provider.Payload, name: name, origin: "inline", format: "inline"}, export)
+			return
+		}
+		if provider.ExplicitFormat {
+			formatHint = provider.Format
+		}
+		binding = provider.Path
 		if provider.Type == "file" {
 			if r.Context().Err() != nil {
 				return
@@ -84,7 +121,7 @@ func (s *Server) handleRulePreview(w http.ResponseWriter, r *http.Request) {
 			if r.Context().Err() != nil {
 				return
 			}
-			if err != nil || len(b) == 0 {
+			if err != nil {
 				writeError(w, http.StatusNotFound, "Rule-provider source is not available")
 				return
 			}
@@ -93,6 +130,7 @@ func (s *Server) handleRulePreview(w http.ResponseWriter, r *http.Request) {
 			declaredMRS = (provider.ExplicitFormat && strings.EqualFold(provider.Format, "mrs")) || hasMRSSuffix(provider.Path)
 		} else {
 			rawURL = provider.URL
+			binding = rawURL
 			declaredMRS = provider.ExplicitFormat && strings.EqualFold(provider.Format, "mrs")
 		}
 	} else {
@@ -106,10 +144,12 @@ func (s *Server) handleRulePreview(w http.ResponseWriter, r *http.Request) {
 			name = filepath.Base(item.Path)
 		}
 		rawURL = item.URL
+		binding = rawURL
+		formatHint = item.Format
 		declaredMRS = strings.EqualFold(item.Format, "mrs") || hasMRSSuffix(item.Path)
 	}
 
-	if len(data) == 0 {
+	if source == "" {
 		if rawURL == "" {
 			writeError(w, http.StatusNotFound, "Selected source has no ruleset URL")
 			return
@@ -161,43 +201,19 @@ func (s *Server) handleRulePreview(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	decode := mrs.DecodeAny
-	if declaredMRS {
-		decode = mrs.DecodeMRS
-	}
-	if r.Context().Err() != nil {
-		return
-	}
-	decoded, err := decode(data)
-	if r.Context().Err() != nil {
-		return
-	}
-	if err != nil {
-		writeError(w, http.StatusUnprocessableEntity, fmt.Sprintf("Failed to decode ruleset: %v", err))
-		return
-	}
-
-	writeJSON(w, http.StatusOK, RulePreviewResponse{
-		Name:   name,
-		Source: source,
-		Type:   string(decoded.Type),
-		Count:  len(decoded.Rules),
-		Rules:  decoded.Rules,
-	})
+	serveRulesetResult(w, r, req, previewSource{
+		data: data, name: name, origin: source, binding: binding,
+		format: strings.ToLower(formatHint), declaredMRS: declaredMRS,
+	}, export)
 }
 
-// previewRuleProvider reloads and copies only the selected provider while the
-// transaction lock is held, so no editor state is read during I/O or response.
+// A request keeps the same published provider identity through fetch and output.
 func (s *Server) previewRuleProvider(name string) (*config.RuleProviderEntry, error) {
-	s.txMu.Lock()
-	defer s.txMu.Unlock()
-	if s.editor == nil {
-		return nil, nil
-	}
-	if err := s.editor.ReloadFromDisk(); err != nil {
+	snap, err := s.readSnapshot()
+	if err != nil {
 		return nil, err
 	}
-	for _, p := range s.editor.GetRuleProviders() {
+	for _, p := range snap.providers {
 		if p.Name == name {
 			entry := p
 			return &entry, nil

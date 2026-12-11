@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -10,24 +11,16 @@ import (
 	"os"
 	"os/exec"
 	"slices"
-	"strings"
 	"time"
 
 	"miru/internal/config"
 )
 
 func (s *Server) routingTargets() []string {
-	targets := s.editor.GetDiscoveredProxies()
-	if s.mode == "nikki" && s.effectivePath != "" {
-		if effective, err := config.NewYAMLEditor(s.effectivePath); err == nil {
-			for _, v := range effective.GetDiscoveredProxies() {
-				if !slices.Contains(targets, v) {
-					targets = append(targets, v)
-				}
-			}
-		}
+	if snap := s.published.Load(); snap != nil {
+		return snap.targets
 	}
-	return slices.DeleteFunc(targets, func(v string) bool { return strings.ContainsAny(v, ",\r\n") })
+	return nil
 }
 
 // Serialize edits and reload, and do not return a success response before
@@ -42,145 +35,225 @@ func (s *Server) guardMutation(next http.HandlerFunc) http.HandlerFunc {
 
 func (s *Server) guardConfig(next http.HandlerFunc, mutation bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		s.txMu.Lock()
-		defer s.txMu.Unlock()
 		if r.Method == http.MethodGet || r.Method == http.MethodHead {
-			if s.editor != nil {
-				if err := s.editor.ReloadFromDisk(); err != nil {
-					writeError(w, 500, "Cannot read configuration")
-					return
-				}
-			}
 			next(w, r)
 			return
 		}
-		if r.URL.Path == "/api/reload" {
-			next(w, r)
-			return
-		}
-		if s.editor == nil {
-			next(w, r)
-			return
-		}
-		if mutation {
-			if err := s.preflightNikki(r.Context()); err != nil {
-				writeError(w, http.StatusConflict, err.Error())
-				return
-			}
-		}
-		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
-		before, err := os.ReadFile(s.configPath)
-		if err != nil {
-			writeError(w, 500, "Cannot read configuration")
-			return
-		}
-		if err = s.editor.ReloadFromDisk(); err != nil {
-			writeError(w, 500, "Cannot read configuration")
-			return
-		}
-		s.pendingDeletes = nil
-		defer func() { s.pendingDeletes = nil }()
 		rec := httptest.NewRecorder()
-		var staged []byte
-		var stagedSet, wrote bool
-		if mutation {
-			s.editor.SetSaveSink(func(data []byte) error {
-				staged = append([]byte(nil), data...)
-				stagedSet = true
-				return nil
-			})
-			defer s.editor.SetSaveSink(nil)
-		}
-		next(rec, r)
-		if mutation {
-			s.editor.SetSaveSink(nil)
-		}
-
-		after := before
-		readErr := error(nil)
-		if mutation && stagedSet {
-			after = staged
-		} else {
-			after, readErr = os.ReadFile(s.configPath)
-		}
-		if mutation && rec.Code < 400 && readErr == nil && !bytes.Equal(before, after) {
-			// A non-staged handler has already replaced the file.
-			wrote = !stagedSet
-			if err := s.validateRoutingMutation(before, after); err != nil {
-				rec = httptest.NewRecorder()
-				writeRoutingValidationError(rec, err)
-			} else if stagedSet {
-				// Publish only after validation; rejected candidates never touch
-				// the file, backup or apply.
-				if writeErr := config.AtomicBytes(s.configPath, after); writeErr != nil {
-					rec = httptest.NewRecorder()
-					writeError(rec, 500, "Cannot write configuration")
-					readErr = writeErr
-				} else {
-					wrote = true
-				}
+		s.txMu.Lock()
+		func() {
+			defer s.txMu.Unlock()
+			kind := "mutation"
+			if r.URL.Path == "/api/reload" {
+				kind = "manual_reload"
 			}
-		}
-		if rec.Code >= 400 || readErr != nil {
-			if wrote || (readErr != nil && !stagedSet) {
-				err = s.editor.Restore(before)
-			} else {
-				err = s.editor.ReloadFromDisk()
-			}
-			if err != nil {
-				writeError(w, 500, "Restore failed")
-				return
-			}
-			if readErr != nil {
-				writeError(w, 500, "Cannot read configuration")
-				return
-			}
-		} else if !bytes.Equal(before, after) {
-			var checks, recoveryChecks []providerCheck
-			if mutation {
-				var old, next providerConfig
-				if old, err = readProviderConfig(before, s.mode); err == nil {
-					if next, err = readProviderConfig(after, s.mode); err == nil {
-						checks = providerChecks(old, next)
-						recoveryChecks = providerChecks(next, old)
-					}
-				}
-			}
-			if err == nil {
-				if err = config.AtomicBytes(s.configPath+".miru.bak", before); err == nil {
-					err = s.applyAndConfirm(checks)
-				}
-			}
-			if err != nil {
-				if restoreErr := s.editor.Restore(before); restoreErr != nil {
-					writeError(w, 500, "Apply failed; restore failed")
-					return
-				}
-				if restoreErr := s.applyAndConfirm(recoveryChecks); restoreErr != nil {
-					writeError(w, 502, "Apply failed; old file restored, recovery apply failed")
-					return
-				}
-				writeError(w, 502, "Apply failed; previous configuration restored")
-				return
-			}
-			for _, key := range s.pendingDeletes {
-				if err := s.removeRuleCacheKey(key); err != nil {
-					log.Printf("Cache removal: %v", err)
-				}
-			}
-		}
-		for k, vals := range rec.Header() {
-			for _, v := range vals {
-				w.Header().Add(k, v)
-			}
-		}
-		w.WriteHeader(rec.Code)
-		_, _ = w.Write(rec.Body.Bytes())
+			op := s.beginOperation(rec.Header(), kind)
+			s.runConfigTransaction(rec, r.WithContext(operationContext(r.Context(), op)), next, mutation)
+			op.finish(rec.Code)
+		}()
+		sendRecorded(w, rec)
 	}
 }
 
-func (s *Server) restartNikki() error {
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+func sendRecorded(w http.ResponseWriter, rec *httptest.ResponseRecorder) {
+	for k, vals := range rec.Header() {
+		for _, v := range vals {
+			w.Header().Add(k, v)
+		}
+	}
+	w.WriteHeader(rec.Code)
+	_, _ = w.Write(rec.Body.Bytes())
+}
+
+func (s *Server) runConfigTransaction(w http.ResponseWriter, r *http.Request, next http.HandlerFunc, mutation bool) {
+	// Runtime-only provider updates share this gate with configuration apply,
+	// never the editor or writer transaction itself.
+	s.manual.runtime.Lock()
+	defer s.manual.runtime.Unlock()
+	op := operationFrom(r.Context())
+	if r.Context().Err() != nil {
+		op.failure("request_rejected")
+		writeError(w, http.StatusRequestTimeout, "Request canceled before commit")
+		return
+	}
+	s.snapshotMu.Lock()
+	snap, snapErr := s.refreshSnapshotLocked()
+	if snapErr == nil {
+		s.editing = true
+	}
+	s.snapshotMu.Unlock()
+	if snapErr == nil && snap != nil {
+		op.revisionDigest(snap.sourceDigest)
+	}
+	if snapErr != nil {
+		op.failAt("validate", "invalid_profile")
+		writeError(w, 500, "Cannot read configuration")
+		return
+	}
+	defer func() {
+		s.snapshotMu.Lock()
+		defer s.snapshotMu.Unlock()
+		_, _ = s.refreshSnapshotLocked()
+		s.editing = false
+	}()
+	if !mutation || s.editor == nil {
+		next(w, r)
+		return
+	}
+	op.step("revision")
+	before, err := os.ReadFile(s.configPath)
+	if err != nil {
+		writeError(w, 500, "Cannot read configuration")
+		return
+	}
+	op.revisionBytes(before)
+	if !requireRevision(w, r, before) {
+		op.failure("revision_conflict")
+		return
+	}
+	if err = s.editor.ResetDocument(before); err != nil {
+		writeError(w, 500, "Cannot read configuration")
+		return
+	}
+	op.step("preflight")
+	if err = s.preflightNikki(r.Context()); err != nil {
+		op.failure("uci_conflict")
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
+	s.pendingDeletes = nil
+	defer func() { s.pendingDeletes = nil }()
+	rec := httptest.NewRecorder()
+	op.step("candidate")
+	var candidate []byte
+	s.editor.SetSaveSink(func(data []byte) error { candidate = append([]byte(nil), data...); return nil })
+	func() { defer s.editor.SetSaveSink(nil); next(rec, r) }()
+	if rec.Code >= 400 || candidate == nil || bytes.Equal(before, candidate) || r.Context().Err() != nil {
+		if rec.Code >= 400 || r.Context().Err() != nil {
+			op.failure("request_rejected")
+		} else {
+			op.selection("unchanged", "unchanged")
+			op.provider("not_needed")
+		}
+		if err := s.editor.ResetDocument(before); err != nil {
+			writeError(w, 500, "Could not reset configuration editor")
+			return
+		}
+		if r.Context().Err() != nil {
+			writeError(w, http.StatusRequestTimeout, "Request canceled before commit")
+			return
+		}
+		sendRecorded(w, rec)
+		return
+	}
+	op.revisionBytes(candidate)
+	op.step("validate")
+	if err := s.validateRoutingMutation(before, candidate); err != nil {
+		op.failure("invalid_profile")
+		_ = s.editor.ResetDocument(before)
+		writeRoutingValidationError(w, err)
+		return
+	}
+	oldProviders, oldErr := readProviderConfig(before, s.mode)
+	newProviders, newErr := readProviderConfig(candidate, s.mode)
+	if oldErr != nil || newErr != nil {
+		op.failure("invalid_profile")
+		_ = s.editor.ResetDocument(before)
+		writeError(w, 400, "Cannot validate configuration providers")
+		return
+	}
+	op.step("candidate")
+	plan, prepErr := s.prepareNikkiApply(r.Context(), before, candidate)
+	if prepErr != nil {
+		op.failure("invalid_profile")
+		_ = s.editor.ResetDocument(before)
+		writeError(w, http.StatusConflict, prepErr.Error())
+		return
+	}
+	if plan != nil {
+		op.selection(plan.method, plan.reason)
+	}
+	op.step("save")
+	if err := config.AtomicBytesIf(s.configPath, candidate, func() error {
+		if err := r.Context().Err(); err != nil {
+			return err
+		}
+		if err := verifyCurrentFile(s.configPath, before); err != nil {
+			return err
+		}
+		if err := config.WritePrivateBackup(s.configPath+".miru.bak", before); err != nil {
+			return err
+		}
+		if err := r.Context().Err(); err != nil {
+			return err
+		}
+		return verifyCurrentFile(s.configPath, before)
+	}); err != nil {
+		_ = s.editor.ResetDocument(before)
+		if errors.Is(err, errSourceChanged) {
+			op.failure("source_changed")
+			revisionConflict(w)
+			return
+		}
+		if r.Context().Err() != nil {
+			writeError(w, http.StatusRequestTimeout, "Request canceled before commit")
+			return
+		}
+		op.failure("publication_failed")
+		writeError(w, 500, "Cannot publish configuration and recovery backup")
+		return
+	}
+	checks := providerChecks(oldProviders, newProviders)
+	if err := s.executePreparedApply(plan, checks, before, candidate, op); err != nil {
+		setApplyFailure(w.Header(), err)
+		setNikkiApplyMethod(w.Header(), plan)
+		// If a lower layer failed without its own stage-specific classification,
+		// preserve that point before moving into recovery.
+		op.firstFailureIfMissing("operation_failed")
+		op.step("restore")
+		op.rollback("attempted")
+		restoreErr := s.editor.RestoreIf(before, func() error { return verifyCurrentFile(s.configPath, candidate) })
+		if errors.Is(restoreErr, errSourceChanged) {
+			op.rollback("skipped_newer_revision")
+			writeError(w, 502, "Apply failed; a newer configuration was left unchanged")
+			return
+		}
+		if restoreErr != nil {
+			op.rollback("failed")
+			writeError(w, 500, "Apply failed; restore failed")
+			return
+		}
+		op.step("recovery")
+		if restoreErr = s.recoverPreparedApply(plan, providerChecks(newProviders, oldProviders), candidate, before, op); restoreErr != nil {
+			op.rollback("failed")
+			writeError(w, 502, "Apply failed; old file restored, recovery apply failed")
+			return
+		}
+		op.rollback("succeeded")
+		writeError(w, 502, "Apply failed; previous configuration restored")
+		return
+	}
+	if err := verifyCurrentFile(s.configPath, candidate); err != nil {
+		op.failAt("revision", "source_changed")
+		revisionConflict(w)
+		return
+	}
+	if plan == nil || plan.method != "unchanged" {
+		setApplyEvidence(rec.Header(), len(checks))
+	} else {
+		rec.Header().Set(savedHeader, "yes")
+	}
+	setNikkiApplyMethod(rec.Header(), plan)
+	for _, key := range s.pendingDeletes {
+		if err := s.removeRuleCacheKey(key); err != nil {
+			log.Print("Rule cache removal failed after apply")
+		}
+	}
+	sendRecorded(w, rec)
+}
+
+func (s *Server) restartNikki(parent context.Context) error {
+	ctx, cancel := context.WithTimeout(parent, 60*time.Second)
 	defer cancel()
 	if err := exec.CommandContext(ctx, "/etc/init.d/nikki", "restart").Run(); err != nil {
 		return fmt.Errorf("Nikki restart failed: %w", err)

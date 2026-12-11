@@ -43,7 +43,7 @@ func newRoutingGuardServer(t *testing.T, mode, source, runtime string) (*Server,
 		Apply: func() error { applies++; return nil },
 	})
 	mux := http.NewServeMux()
-	s.RegisterRoutes(mux)
+	registerCurrentClientRoutes(s, mux)
 	return s, mux, path, rulesDir, &applies
 }
 

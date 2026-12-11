@@ -1,0 +1,7 @@
+# HTTP limits and configuration reads
+
+Miru keeps a complete read-only view of its configuration. Reading the local rules, catalog status or a preview does not parse unchanged YAML. A file replacement is detected on the next configuration read. If external YAML is invalid, that operation fails rather than publishing an incomplete view. A status poll only checks the controller with the last published credentials. During an apply, readers can see the previous confirmed view until the mutation finishes. External writers should replace whole files atomically.
+
+* Configure parallel previews with `-preview-concurrency N` or `MIRU_PREVIEW_CONCURRENCY=N`; the flag wins. The default is **2**, range **1–32**. On a small router, start with **1**. A full pool returns HTTP **429** and `Retry-After: 1`. Increasing this number increases peak memory use.
+* API request bodies are limited to **1 MiB**, including whitespace. A request body must be one JSON object. Empty bodies remain valid on operations that do not take a payload. A size violation returns **413**; malformed or trailing JSON returns **400**.
+* The HTTP listener has 5 s to read headers, 15 s to read the entire request, a 150 s write timeout and a 60 s idle timeout. A persisted edit has up to 65 s to apply and a separate budget of up to 65 s to recover. Closing a tab is **not** a way to undo a persisted change; refresh after reconnecting to see the result. A transport timeout does not prove a mutation failed.

@@ -240,6 +240,9 @@ func (s *Server) handleRawRules(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "Invalid JSON body: "+err.Error())
 			return
 		}
+		if !s.requireRulePosition(w, r, req.Index, false) {
+			return
+		}
 		rules := s.editor.GetRules()
 		if req.Index >= 0 && req.Index < len(rules) && config.IsManagedQuicRule(rules[req.Index]) && rules[req.Index] != req.Rule {
 			writeError(w, http.StatusBadRequest, "Automatic QUIC rules are managed; use the QUIC control instead")
@@ -279,6 +282,9 @@ func (s *Server) handleRawRules(w http.ResponseWriter, r *http.Request) {
 		idx, err := strconv.Atoi(idxStr)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, "Invalid index: "+idxStr)
+			return
+		}
+		if !s.requireRulePosition(w, r, idx, false) {
 			return
 		}
 		rules := s.editor.GetRules()
@@ -322,6 +328,9 @@ func (s *Server) handleMoveRawRule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !s.requireRulePosition(w, r, req.From, false) {
+		return
+	}
 	rules := s.editor.GetRules()
 	if req.From >= 0 && req.From < len(rules) && config.IsManagedQuicRule(rules[req.From]) {
 		writeError(w, http.StatusBadRequest, "Automatic QUIC rules are managed; use the QUIC control instead")

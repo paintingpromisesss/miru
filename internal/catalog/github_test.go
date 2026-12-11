@@ -1,20 +1,20 @@
 package catalog
 
 import (
+	"os"
 	"testing"
 	"time"
 )
 
 func TestCatalogLiveFetch(t *testing.T) {
-	if testing.Short() {
-		t.Skip("skipping live network test in short mode")
+	if testing.Short() || os.Getenv("MIRU_LIVE_TESTS") != "1" {
+		t.Skip("set MIRU_LIVE_TESTS=1 to run this live upstream test")
 	}
 
 	cat := NewCatalog("MetaCubeX/meta-rules-dat", "meta", "", 1*time.Hour, "")
 	files, err := cat.fetchTree(t.Context())
 	if err != nil {
-		t.Logf("fetchTree error: %v", err)
-		return
+		t.Fatalf("catalog fetch failed: %v", err)
 	}
 
 	if len(files) == 0 {

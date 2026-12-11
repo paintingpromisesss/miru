@@ -16,6 +16,7 @@ type ProxyGroupEntry struct {
 	URL                 string   `json:"url,omitempty" yaml:"url,omitempty"`
 	Interval            int      `json:"interval,omitempty" yaml:"interval,omitempty"`
 	Tolerance           *int     `json:"tolerance,omitempty" yaml:"tolerance,omitempty"`
+	IncludeAll          *bool    `json:"include_all,omitempty" yaml:"include-all,omitempty"`
 	IncludeAllProxies   *bool    `json:"include_all_proxies,omitempty" yaml:"include-all-proxies,omitempty"`
 	IncludeAllProviders *bool    `json:"include_all_providers,omitempty" yaml:"include-all-providers,omitempty"`
 	Lazy                *bool    `json:"lazy,omitempty" yaml:"lazy,omitempty"`
@@ -107,6 +108,7 @@ type ProxyGroupPatch struct {
 	URL                 *string   `json:"url" yaml:"url,omitempty"`
 	Interval            *int      `json:"interval" yaml:"interval,omitempty"`
 	Tolerance           *int      `json:"tolerance" yaml:"tolerance,omitempty"`
+	IncludeAll          *bool     `json:"include_all" yaml:"include-all,omitempty"`
 	IncludeAllProxies   *bool     `json:"include_all_proxies" yaml:"include-all-proxies,omitempty"`
 	IncludeAllProviders *bool     `json:"include_all_providers" yaml:"include-all-providers,omitempty"`
 	Lazy                *bool     `json:"lazy" yaml:"lazy,omitempty"`
@@ -189,16 +191,43 @@ func (e *YAMLEditor) patchProxyGroup(name string, patch ProxyGroupPatch) (bool, 
 			patch.Type = nil
 		}
 	}
+	if patch.Filter != nil {
+		if err := validateMihomoFilter("filter", *patch.Filter); err != nil {
+			return false, err
+		}
+	}
+	if patch.ExcludeFilter != nil {
+		if err := validateMihomoFilter("exclude-filter", *patch.ExcludeFilter); err != nil {
+			return false, err
+		}
+	}
 	var updates yaml.Node
 	if err := updates.Encode(patch); err != nil {
 		return false, err
+	}
+	// Only an explicitly cleared optional text field removes a YAML key.
+	// Validate and encode the complete patch before mutating either node.
+	changed := false
+	for _, field := range []struct {
+		key   string
+		value *string
+	}{{"filter", patch.Filter}, {"exclude-filter", patch.ExcludeFilter}} {
+		if field.value == nil || *field.value != "" {
+			continue
+		}
+		deleteMappingKey(&updates, field.key)
+		if group != nil {
+			if _, idx := mappingValue(group, field.key); idx >= 0 {
+				deleteMappingKey(group, field.key)
+				changed = true
+			}
+		}
 	}
 	if group == nil {
 		section = e.ensureSection("proxy-groups", yaml.SequenceNode, "!!seq")
 		section.Content = append(section.Content, &updates)
 		return true, nil
 	}
-	changed := false
 	for i := 0; i < len(updates.Content); i += 2 {
 		key, next := updates.Content[i], updates.Content[i+1]
 		old, idx := mappingValue(group, key.Value)

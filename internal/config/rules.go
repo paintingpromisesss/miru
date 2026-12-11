@@ -226,10 +226,20 @@ func (e *YAMLEditor) AddRule(ruleSet, proxyGroup string) error {
 	return e.AddRuleAt(ruleSet, proxyGroup, -1)
 }
 
-// AddRuleAt adds or retargets a structured RULE-SET route. index is -1 for the
-// default position; otherwise it is a zero-based position in the current rule
-// sequence. An existing first route is repositioned when index is supplied.
+// AddRuleAt inserts or retargets a unique route. index refers to the original
+// sequence: insert before that row; -1 keeps an existing position.
 func (e *YAMLEditor) AddRuleAt(ruleSet, proxyGroup string, index int) error {
+	return e.EditRuleSetRoute(ruleSet, proxyGroup, nil, index, nil)
+}
+
+// ErrRuleSelection means a provider name alone is ambiguous or a selected
+// row does not belong to it. Never guess which of several routes to edit.
+var ErrRuleSelection = errors.New("select the exact RULE-SET route")
+
+// EditRuleSetRoute uses sourceIndex to identify the original scalar, and
+// index to place it. A nil sourceIndex is sufficient only for a unique or
+// new route. A nil noResolve leaves all existing options untouched.
+func (e *YAMLEditor) EditRuleSetRoute(ruleSet, proxyGroup string, sourceIndex *int, index int, noResolve *bool) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
@@ -245,19 +255,36 @@ func (e *YAMLEditor) AddRuleAt(ruleSet, proxyGroup string, index int) error {
 		return fmt.Errorf("%w: rules section is not a sequence", ErrRulePlacement)
 	}
 
-	newRuleStr := fmt.Sprintf("RULE-SET,%s,%s", ruleSet, proxyGroup)
+	if strings.ContainsAny(ruleSet+proxyGroup, ",\r\n") {
+		return fmt.Errorf("%w: invalid ruleset or target name", ErrRulePlacement)
+	}
 	rules, oneToOne := sequenceRules(section.Content)
+	if sourceIndex != nil && (!oneToOne || *sourceIndex < 0 || *sourceIndex >= len(section.Content)) {
+		return fmt.Errorf("%w: invalid source index", ErrRulePlacement)
+	}
 
 	existing := -1
 	for i, n := range section.Content {
-		if n.Kind != yaml.ScalarNode {
+		if sourceIndex != nil && i != *sourceIndex || n.Kind != yaml.ScalarNode || n.ShortTag() != "!!str" {
 			continue
 		}
 		parts := ruleFields(n.Value)
 		if len(parts) >= 3 && strings.EqualFold(strings.TrimSpace(parts[0]), "RULE-SET") && strings.TrimSpace(parts[1]) == ruleSet {
+			if existing >= 0 {
+				return fmt.Errorf("%w: multiple routes use this ruleset; provide route_index", ErrRuleSelection)
+			}
 			existing = i
-			break
 		}
+	}
+	if sourceIndex != nil && existing < 0 {
+		return fmt.Errorf("%w: source row is not a route for the named ruleset", ErrRuleSelection)
+	}
+	if existing < 0 && proxyGroup == "" {
+		return fmt.Errorf("%w: a target is required to create a route", ErrRulePlacement)
+	}
+	newRuleStr := fmt.Sprintf("RULE-SET,%s,%s", ruleSet, proxyGroup)
+	if noResolve != nil && *noResolve {
+		newRuleStr += ",no-resolve"
 	}
 
 	if existing >= 0 {
@@ -284,11 +311,30 @@ func (e *YAMLEditor) AddRuleAt(ruleSet, proxyGroup string, index int) error {
 
 		node := section.Content[existing]
 		parts := ruleFields(node.Value)
-		target := strings.TrimSpace(parts[2])
-		if target == "" {
-			parts[2] += proxyGroup
-		} else {
-			parts[2] = strings.Replace(parts[2], target, proxyGroup, 1)
+		if proxyGroup != "" {
+			target := strings.TrimSpace(parts[2])
+			if target == "" {
+				parts[2] += proxyGroup
+			} else {
+				parts[2] = strings.Replace(parts[2], target, proxyGroup, 1)
+			}
+		}
+		if noResolve != nil {
+			found := false
+			kept := parts[:3]
+			for _, opt := range parts[3:] {
+				if strings.EqualFold(strings.TrimSpace(opt), "no-resolve") {
+					found = true
+					if !*noResolve {
+						continue
+					}
+				}
+				kept = append(kept, opt)
+			}
+			parts = kept
+			if *noResolve && !found {
+				parts = append(parts, "no-resolve")
+			}
 		}
 		node.Value = strings.Join(parts, ",")
 
@@ -600,4 +646,29 @@ func (e *YAMLEditor) MoveRule(fromIndex, toIndex int) error {
 
 	section.Content = result
 	return nil
+}
+
+// RulesForPositions preserves the physical YAML position of every row. An
+// invalid row is represented by an empty placeholder; position-based writes
+// must reject the sequence until it is repaired outside the editor.
+func (e *YAMLEditor) RulesForPositions() ([]string, bool) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	section := e.readSection("rules")
+	if section == nil {
+		return []string{}, true
+	}
+	if section.Kind != yaml.SequenceNode {
+		return []string{}, false
+	}
+	rules := make([]string, len(section.Content))
+	valid := true
+	for i, n := range section.Content {
+		if n.Kind != yaml.ScalarNode || n.ShortTag() != "!!str" || strings.TrimSpace(n.Value) == "" {
+			valid = false
+			continue
+		}
+		rules[i] = n.Value
+	}
+	return rules, valid
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 
 	"miru/internal/config"
@@ -32,6 +33,8 @@ type EditRuleRequest struct {
 	URL        string `json:"url,omitempty"`
 	Behavior   string `json:"behavior,omitempty"`
 	Format     string `json:"format,omitempty"`
+	RouteIndex *int   `json:"route_index,omitempty"`
+	NoResolve  *bool  `json:"no_resolve,omitempty"`
 	Index      *int   `json:"index,omitempty"`
 }
 
@@ -114,13 +117,14 @@ func (s *Server) handleAddRule(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "MRS does not support classical rules")
 		return
 	}
-	if req.Path == "" {
-		ext := map[string]string{"mrs": "mrs", "text": "txt", "yaml": "yaml"}[req.Format]
+	explicitPath := req.Path != ""
+	if !explicitPath {
+		ext := ruleExtension(req.Format)
 		if ext == "" {
 			writeError(w, http.StatusBadRequest, "Unsupported rule format")
 			return
 		}
-		path, err := s.defaultRuleCachePath(req.Name + "." + ext)
+		path, err := s.defaultRuleCachePath(req.Name + ext)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, errRuleCachePath.Error())
 			return
@@ -153,7 +157,7 @@ func (s *Server) handleAddRule(w http.ResponseWriter, r *http.Request) {
 		if p.Name != req.Name {
 			continue
 		}
-		if p.URL != req.URL || p.Behavior != req.Behavior || p.Format != req.Format {
+		if p.Type != "http" || sourceOf(p) != sourceOf(provEntry) {
 			writeError(w, http.StatusConflict, "Rule provider name belongs to a different ruleset")
 			return
 		}
@@ -170,6 +174,20 @@ func (s *Server) handleAddRule(w http.ResponseWriter, r *http.Request) {
 		reuse = true
 	}
 	if !reuse {
+		if err := s.cachePathFree(provEntry.Path); errors.Is(err, errCacheClaimed) {
+			if explicitPath {
+				writeError(w, http.StatusConflict, err.Error())
+				return
+			}
+			provEntry.Path, err = s.freshCachePath(provEntry.Format)
+			if err != nil {
+				writeError(w, http.StatusConflict, "Cannot allocate an unused cache path")
+				return
+			}
+		} else if err != nil {
+			writeError(w, http.StatusBadRequest, errRuleCachePath.Error())
+			return
+		}
 		if err := s.editor.AddRuleProvider(provEntry); err != nil {
 			if strings.Contains(err.Error(), "already exists") {
 				writeError(w, http.StatusConflict, err.Error())
@@ -181,9 +199,17 @@ func (s *Server) handleAddRule(w http.ResponseWriter, r *http.Request) {
 	}
 
 	settings, global := s.editor.AutomaticQuicSettings()
-	if err := s.editor.AddRuleAt(req.Name, req.ProxyGroup, optionalIndex(req.Index)); err != nil {
+	var flag *bool
+	if req.NoResolve {
+		flag = &req.NoResolve
+	}
+	if err := s.editor.EditRuleSetRoute(req.Name, req.ProxyGroup, nil, optionalIndex(req.Index), flag); err != nil {
 		if !reuse {
 			_ = s.editor.RemoveRuleProvider(req.Name)
+		}
+		if errors.Is(err, config.ErrRuleSelection) {
+			writeError(w, http.StatusConflict, err.Error())
+			return
 		}
 		if errors.Is(err, config.ErrRulePlacement) {
 			writeError(w, http.StatusBadRequest, err.Error())
@@ -193,12 +219,6 @@ func (s *Server) handleAddRule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if req.NoResolve && req.Behavior == "ipcidr" {
-		if err := s.editor.SetRuleNoResolve(req.Name); err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-	}
 	if req.BlockQUIC {
 		if !s.editor.HasRuleSetRoute(req.Name) {
 			writeError(w, http.StatusBadRequest, "Add a route before enabling QUIC for it")
@@ -231,6 +251,14 @@ func (s *Server) handleEditRule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if req.RouteIndex != nil {
+		if !s.requireRulePosition(w, r, *req.RouteIndex, false) {
+			return
+		}
+	} else if req.Index != nil && *req.Index >= 0 && !s.requireRulePosition(w, r, *req.Index, true) {
+		return
+	}
+
 	req.Name = strings.TrimSpace(req.Name)
 	req.ProxyGroup = strings.TrimSpace(req.ProxyGroup)
 
@@ -242,9 +270,23 @@ func (s *Server) handleEditRule(w http.ResponseWriter, r *http.Request) {
 	req.URL = strings.TrimSpace(req.URL)
 	req.Behavior = strings.TrimSpace(req.Behavior)
 	req.Format = strings.TrimSpace(req.Format)
+	var current config.RuleProviderEntry
 	for _, p := range s.editor.GetRuleProviders() {
 		if p.Name != req.Name {
 			continue
+		}
+		if p.Type == "inline" {
+			// Routes edits a single scalar; payload/source edits belong to the
+			// inline endpoint and must never allocate or patch a file cache.
+			if req.URL != "" || req.Format != "" || req.Behavior != "" {
+				writeError(w, 400, "Inline providers do not accept source settings in the route editor")
+				return
+			}
+			if req.ProxyGroup != "" && !slices.Contains(s.routingTargets(), req.ProxyGroup) {
+				writeError(w, 400, "Choose a known routing target")
+				return
+			}
+			break
 		}
 		if err := config.ValidateRuleProvider(p); err != nil {
 			writeError(w, http.StatusBadRequest, "Existing rule provider is invalid: "+err.Error())
@@ -256,6 +298,7 @@ func (s *Server) handleEditRule(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+		current = p
 		break
 	}
 	settings, global := s.editor.AutomaticQuicSettings()
@@ -270,14 +313,42 @@ func (s *Server) handleEditRule(w http.ResponseWriter, r *http.Request) {
 		providerPatch.Format = config.StringPatch{Present: true, Value: req.Format}
 	}
 	if req.URL != "" || req.Behavior != "" || req.Format != "" {
+		if current.Type == "http" {
+			updated := current
+			if req.URL != "" {
+				updated.URL = req.URL
+			}
+			if req.Behavior != "" {
+				updated.Behavior = req.Behavior
+			}
+			if req.Format != "" {
+				updated.Format = req.Format
+			}
+			if sourceOf(current) != sourceOf(updated) {
+				if err := config.ValidateRuleProvider(updated); err != nil {
+					writeError(w, http.StatusBadRequest, err.Error())
+					return
+				}
+				path, err := s.freshCachePath(updated.Format)
+				if err != nil {
+					writeError(w, http.StatusConflict, "Cannot allocate an unused cache path")
+					return
+				}
+				providerPatch.Path = config.StringPatch{Present: true, Value: path}
+			}
+		}
 		if err := s.editor.PatchRuleProvider(req.Name, providerPatch); err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
 	}
 
-	if req.ProxyGroup != "" {
-		if err := s.editor.AddRuleAt(req.Name, req.ProxyGroup, optionalIndex(req.Index)); err != nil {
+	if req.ProxyGroup != "" || req.RouteIndex != nil || req.NoResolve != nil || req.Index != nil {
+		if err := s.editor.EditRuleSetRoute(req.Name, req.ProxyGroup, req.RouteIndex, optionalIndex(req.Index), req.NoResolve); err != nil {
+			if errors.Is(err, config.ErrRuleSelection) {
+				writeError(w, http.StatusConflict, err.Error())
+				return
+			}
 			if errors.Is(err, config.ErrRulePlacement) {
 				writeError(w, http.StatusBadRequest, err.Error())
 				return

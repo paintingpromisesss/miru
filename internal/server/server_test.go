@@ -60,7 +60,7 @@ func setupTestServer(t *testing.T) (*Server, *http.ServeMux, string, string) {
 	})
 
 	mux := http.NewServeMux()
-	srv.RegisterRoutes(mux)
+	registerCurrentClientRoutes(srv, mux)
 
 	return srv, mux, cfgPath, rulesDir
 }
@@ -299,7 +299,7 @@ func TestCheckMihomo(t *testing.T) {
 
 	// Test GET /api/mihomo/status route
 	mux := http.NewServeMux()
-	srv.RegisterRoutes(mux)
+	registerCurrentClientRoutes(srv, mux)
 
 	req := httptest.NewRequest(http.MethodGet, "/api/mihomo/status", nil)
 	rec := httptest.NewRecorder()
@@ -327,6 +327,7 @@ func TestCatalogURLMatchingAndDiff(t *testing.T) {
 			Path:     "geo/geosite/google_gemini.mrs",
 			Category: "geosite",
 			Behavior: "domain",
+			Format:   "mrs",
 			Size:     1000,
 			URL:      "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/google_gemini.mrs",
 		},
@@ -335,6 +336,7 @@ func TestCatalogURLMatchingAndDiff(t *testing.T) {
 			Path:     "geo/geosite/github.mrs",
 			Category: "geosite",
 			Behavior: "domain",
+			Format:   "mrs",
 			Size:     2000,
 			URL:      "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/github.mrs",
 		},
@@ -397,8 +399,8 @@ func TestCatalogURLMatchingAndDiff(t *testing.T) {
 	if !geminiItem.Downloaded {
 		t.Errorf("Expected Downloaded=true, got false")
 	}
-	if geminiItem.HasDiff {
-		t.Errorf("Expected HasDiff=false when sizes match, got true")
+	if geminiItem.HasDiff || geminiItem.Comparison != "unknown" {
+		t.Errorf("Equal size should not prove a version match or difference")
 	}
 
 	// Now modify disk file size to 1500 bytes -> HasDiff should be true
@@ -410,7 +412,7 @@ func TestCatalogURLMatchingAndDiff(t *testing.T) {
 	_ = json.Unmarshal(recDiff.Body.Bytes(), &catResp)
 	for _, it := range catResp.Items {
 		if it.Name == "google_gemini" {
-			if !it.HasDiff {
+			if !it.HasDiff || it.Comparison != "different" {
 				t.Errorf("Expected HasDiff=true when size differs (1500 vs 1000), got false")
 			}
 			break

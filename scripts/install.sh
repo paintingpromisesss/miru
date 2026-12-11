@@ -7,7 +7,7 @@ BIN=/usr/bin/miru
 CONF=/etc/miru/miru.env
 ASSETS="${MIRU_ASSET_DIR:-}"
 VERSION="${MIRU_VERSION-latest}"
-SETTINGS='MIRU_MODE MIRU_CONFIG MIRU_RULES_DIR MIRU_GITHUB_PROXY MIRU_PORT MIRU_BIND MIRU_MIHOMO_API MIRU_MIHOMO_SECRET MIRU_GITHUB_TOKEN MIRU_PASSWORD MIRU_NO_AUTH MIRU_ALLOW_INSECURE_HTTP MIRU_ADMIN_ORIGIN MIRU_UPX'
+SETTINGS='MIRU_MODE MIRU_CONFIG MIRU_RULES_DIR MIRU_GITHUB_PROXY MIRU_PORT MIRU_BIND MIRU_MIHOMO_API MIRU_MIHOMO_SECRET MIRU_GITHUB_TOKEN MIRU_PASSWORD MIRU_NO_AUTH MIRU_ALLOW_INSECURE_HTTP MIRU_ADMIN_ORIGIN MIRU_UPX GOMEMLIMIT'
 # Keep output readable when redirected or used by an automation.
 if [ -t 1 ] && [ "${TERM:-dumb}" != dumb ]; then
     C=$(printf '\033'); B="$C[1m"; G="$C[32m"; Y="$C[33m"; R="$C[31m"; N="$C[0m"
@@ -295,13 +295,14 @@ mode_defaults() {
 mode_defaults
 : "${MIRU_PORT:=8787}"
 : "${MIRU_BIND:=127.0.0.1}"
-: "${MIRU_MIHOMO_API:=http://127.0.0.1:9090}"
+: "${MIRU_MIHOMO_API:=auto}"
 : "${MIRU_MIHOMO_SECRET:=}"
 : "${MIRU_GITHUB_TOKEN:=}"
 : "${MIRU_PASSWORD:=}"
 : "${MIRU_NO_AUTH:=false}"
 : "${MIRU_ALLOW_INSECURE_HTTP:=false}"
 : "${MIRU_ADMIN_ORIGIN:=}"
+: "${GOMEMLIMIT:=}"
 apply_overrides $SETTINGS
 case "$MIRU_NO_AUTH" in 1|true) MIRU_NO_AUTH=true;; 0|false) MIRU_NO_AUTH=false;; *) fail "Invalid MIRU_NO_AUTH";; esac
 case "$MIRU_ALLOW_INSECURE_HTTP" in 1|true) MIRU_ALLOW_INSECURE_HTTP=true;; 0|false) MIRU_ALLOW_INSECURE_HTTP=false;; *) fail "Invalid MIRU_ALLOW_INSECURE_HTTP";; esac
@@ -382,8 +383,8 @@ if [ "$INTERACTIVE" = true ] && [ "$EDIT" = true ]; then
             done
             if ! is_explicit MIRU_RULES_DIR; then prompt "Rules cache directory" "$MIRU_RULES_DIR"; MIRU_RULES_DIR=$ANSWER; fi
             while ! is_explicit MIRU_MIHOMO_API; do
-                prompt "Mihomo controller URL" "$MIRU_MIHOMO_API"
-                case "$ANSWER" in http://?*|https://?*) MIRU_MIHOMO_API=$ANSWER; break;; *) warn "Enter an http:// or https:// URL.";; esac
+                prompt "Mihomo controller (auto / URL)" "$MIRU_MIHOMO_API"
+                case "$ANSWER" in auto|http://?*|https://?*) MIRU_MIHOMO_API=$ANSWER; break;; *) warn "Enter auto or an http:// or https:// URL.";; esac
             done
             if ! is_explicit MIRU_GITHUB_PROXY; then prompt "GitHub proxy (auto / none / URL)" "$MIRU_GITHUB_PROXY"; MIRU_GITHUB_PROXY=$ANSWER; fi
         fi
@@ -405,7 +406,7 @@ valid_bind "$MIRU_BIND" || fail "Invalid listen address"
 [ -n "$MIRU_RULES_DIR" ] || fail "Invalid MIRU_RULES_DIR"
 [ -n "$MIRU_GITHUB_PROXY" ] || fail "Invalid MIRU_GITHUB_PROXY"
 if is_explicit MIRU_MIHOMO_API; then
-    case "$MIRU_MIHOMO_API" in http://?*|https://?*) ;; *) fail "Invalid MIRU_MIHOMO_API";; esac
+    case "$MIRU_MIHOMO_API" in auto|http://?*|https://?*) ;; *) fail "Invalid MIRU_MIHOMO_API";; esac
 fi
 printf '\n  %-19s %s\n' 'Mode' "$MIRU_MODE" 'Binary variant' "$VARIANT" 'Config' "$MIRU_CONFIG" 'Rules cache' "$MIRU_RULES_DIR" 'Listen' "$MIRU_BIND:$MIRU_PORT" 'Controller' "$MIRU_MIHOMO_API"
 if [ "$MIRU_NO_AUTH" = true ]; then
@@ -461,7 +462,7 @@ done
 chmod 755 "$STAGE/$NAME"
 candidate_version=$("$STAGE/$NAME" -version) && [ "$candidate_version" = "$VERSION" ] || fail "Downloaded binary version mismatch or unsupported executable"
 ok "Release checksum manifest, version and assets verified"
-export MIRU_MODE MIRU_CONFIG MIRU_RULES_DIR MIRU_GITHUB_PROXY MIRU_PORT MIRU_BIND MIRU_MIHOMO_API MIRU_MIHOMO_SECRET MIRU_GITHUB_TOKEN MIRU_PASSWORD MIRU_NO_AUTH MIRU_ALLOW_INSECURE_HTTP MIRU_ADMIN_ORIGIN
+export MIRU_MODE MIRU_CONFIG MIRU_RULES_DIR MIRU_GITHUB_PROXY MIRU_PORT MIRU_BIND MIRU_MIHOMO_API MIRU_MIHOMO_SECRET MIRU_GITHUB_TOKEN MIRU_PASSWORD MIRU_NO_AUTH MIRU_ALLOW_INSECURE_HTTP MIRU_ADMIN_ORIGIN GOMEMLIMIT
 "$STAGE/$NAME" -check-config || fail "Downloaded binary rejected the configuration"
 section "3 / 4  Install and start service"
 write_var() {
@@ -470,6 +471,8 @@ write_var() {
     printf "'\n"
 }
 for key in $SETTINGS; do
+    # No memory limit unless explicitly configured; leave service drop-ins effective.
+    [ "$key" != GOMEMLIMIT ] || [ -n "$GOMEMLIMIT" ] || continue
     eval 'value=${'"$key"'}'
     write_var "$key" "$value"
 done > "$STAGE/miru.env"

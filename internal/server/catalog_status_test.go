@@ -17,8 +17,8 @@ func TestCatalogActiveRequiresRoutingAndCorrectProvider(t *testing.T) {
 	s,mux,_,dir:=setupTestServer(t)
 	const url="https://raw.githubusercontent.com/paintingpromisesss/tachyon-mihomo/generated/spotify-domain.mrs"
 	s.catalog.SetFilesForTest([]catalog.GitHubFile{
-		{Name:"spotify-domain",Path:"spotify-domain.mrs",Behavior:"domain",URL:url},
-		{Name:"spotify-other",Path:"spotify-domain.mrs",Behavior:"domain",URL:"https://example.org/spotify-domain.mrs"},
+		{Name:"spotify-domain",Path:"spotify-domain.mrs",Behavior:"domain",Format:"mrs",URL:url},
+		{Name:"spotify-other",Path:"spotify-domain.mrs",Behavior:"domain",Format:"mrs",URL:"https://example.org/spotify-domain.mrs"},
 	})
 	if err:=s.editor.AddRuleProvider(config.RuleProviderEntry{Name:"spotify-domain",URL:url,Behavior:"domain",Format:"mrs"});err!=nil{t.Fatal(err)}
 	if err:=s.editor.Save();err!=nil{t.Fatal(err)}
@@ -41,5 +41,5 @@ func TestCatalogActiveRequiresRoutingAndCorrectProvider(t *testing.T) {
 	mux.ServeHTTP(w,httptest.NewRequest(http.MethodDelete,"/api/rules?name=spotify-domain&delete_file=false",nil))
 	if w.Code!=200{t.Fatal(w.Code,w.Body.String())}
 	v=get()
-	if v[0].Applied||v[0].Registered||!v[0].Downloaded{t.Fatalf("cached file must not imply active: %+v",v)}
+	if v[0].Applied||v[0].Registered||v[0].Downloaded{t.Fatalf("unowned file must not imply a provider cache: %+v",v)}
 }

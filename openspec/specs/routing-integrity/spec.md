@@ -99,3 +99,43 @@ Standalone edits SHALL NOT delete an existing terminal `MATCH`, introduce a seco
 #### Scenario: Subscription fallback stays inherited
 - **WHEN** Nikki's effective profile has a subscription `MATCH` after the editable rules
 - **THEN** adding a managed route leaves that fallback untouched and never copies it into `nikki-rules`
+
+### Requirement: Edit a selected ruleset route
+Miru SHALL identify an existing editable RULE-SET route by its physical source index and exact original scalar within the submitted revision. Selecting a destination position SHALL NOT change that identity. Name-only mutations SHALL NOT choose between multiple matching rows.
+
+#### Scenario: Move the second route
+- **WHEN** a provider is used twice and the second route is selected and moved before the first with a new target
+- **THEN** only the selected ordinary route changes and moves; other route text and relative order remain unchanged
+
+#### Scenario: Conflicting source row
+- **WHEN** the revision or expected original row does not match, or the requested route name differs from that row
+- **THEN** no edit is saved or applied
+
+### Requirement: Preserve ruleset options on structured edits
+Miru SHALL support enabling and disabling no-resolve on any editable RULE-SET, including classical providers. Matching the keyword, rule type and options SHALL ignore case and surrounding whitespace, while provider names remain exact. Untouched fields and parameters SHALL retain their original scalar text and order.
+
+#### Scenario: Toggle a flag on a formatted route
+- **WHEN** an operator toggles no-resolve on a classical route containing src or other options, or changes the target without editing the flag
+- **THEN** only the requested target or flag changes; an existing mixed-case flag is not duplicated
+
+### Requirement: Offer usable route filters and domain defaults
+Miru SHALL expose IP-CIDR6 and GEOSITE as explicit route filters. The domain form SHALL use a target from the current configuration, allow cancellation without changes, and never submit an empty list.
+
+#### Scenario: Use a standalone configuration
+- **WHEN** there is no Nikki-style proxy group and an operator opens the domain form
+- **THEN** an available target is selected; blank submission or cancellation sends no write
+
+### Requirement: Advanced group controls preserve stored settings
+Miru SHALL support `include-all`, `include-all-proxies`, `include-all-providers`, and the load-balance strategy `sticky-sessions`. A group edit SHALL validate supplied filter and exclude-filter segments using Mihomo syntax, preserve untouched fields and remove an optional filter on explicit empty input.
+
+#### Scenario: Independent include options
+- **WHEN** a user enables the aggregate flag or a separate include flag, or selects sticky-sessions
+- **THEN** only changed group fields are sent and their values round-trip through YAML
+
+#### Scenario: Explicit filter clear
+- **WHEN** a user clears a group filter but leaves its exclusion unchanged
+- **THEN** only the cleared filter is removed; reopening and saving without edits changes neither field
+
+#### Scenario: Multiple filter patterns
+- **WHEN** a submitted filter has backtick-delimited segments
+- **THEN** supported lookarounds and inline flags are accepted and a malformed segment rejects the entire edit before writing

@@ -35,7 +35,7 @@ func TestNikkiEditAndRollback(t *testing.T) {
 		return nil
 	}})
 	mux := http.NewServeMux()
-	s.RegisterRoutes(mux)
+	registerCurrentClientRoutes(s, mux)
 	send := func(name string) *httptest.ResponseRecorder {
 		r := httptest.NewRequest("POST", "/api/rules", strings.NewReader(fmt.Sprintf("{\"name\":%q,\"url\":\"https://example.org/rules.mrs\",\"behavior\":\"domain\",\"format\":\"mrs\",\"proxy_group\":\"VPN-NON-RU\"}", name)))
 		w := httptest.NewRecorder()
@@ -72,7 +72,7 @@ func TestNikkiCustomDomains(t *testing.T) {
 	}
 	s := New(Config{Editor: e, Mode: "nikki", ConfigPath: p, Apply: func() error { return nil }})
 	m := http.NewServeMux()
-	s.RegisterRoutes(m)
+	registerCurrentClientRoutes(s, m)
 	r := httptest.NewRequest("POST", "/api/domains", strings.NewReader("{\"domains\":[\"example.org\",\"+.Example.com\",\"example.org\"],\"proxy_group\":\"VPN-NON-RU\"}"))
 	w := httptest.NewRecorder()
 	m.ServeHTTP(w, r)
@@ -113,7 +113,7 @@ func TestNikkiDeleteProviderAndCache(t *testing.T) {
 	}
 	s := New(Config{Editor: e, ConfigPath: p, RulesDir: rd, Mode: "nikki", EffectivePath: runtimeFile, Apply: func() error { return nil }})
 	m := http.NewServeMux()
-	s.RegisterRoutes(m)
+	registerCurrentClientRoutes(s, m)
 	w := httptest.NewRecorder()
 	m.ServeHTTP(w, httptest.NewRequest("DELETE", "/api/raw-rules?index=0", nil))
 	if w.Code != 200 {

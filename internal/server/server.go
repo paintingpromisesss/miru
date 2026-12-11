@@ -1,10 +1,12 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"miru/internal/catalog"
@@ -13,6 +15,11 @@ import (
 )
 
 type Server struct {
+	traces operationStore
+
+	restartService func(context.Context) error // test seam for native Nikki restart only
+
+	manual         manualUpdates
 	editor         *config.YAMLEditor
 	catalog        *catalog.Catalog
 	rulesDir       string
@@ -24,64 +31,72 @@ type Server struct {
 	effectivePath  string
 	apply          func() error
 	txMu           sync.Mutex
+	published      atomic.Pointer[configSnapshot]
+	snapshotMu     sync.Mutex
+	editing        bool // protected by snapshotMu; while true, serve last complete publication
+	previewSlots   chan struct{}
 	pendingDeletes []string
 	catalogs       map[string]*catalog.Catalog
 	previewClient  *http.Client
 }
 
 type Config struct {
-	Editor        *config.YAMLEditor
-	Catalog       *catalog.Catalog
-	RulesDir      string
-	MihomoAPI     string
-	MihomoSecret  string
-	ConfigPath    string
-	Mode          string
-	EffectivePath string
-	Apply         func() error // optional injection for tests
-	Catalogs      map[string]*catalog.Catalog
+	Editor             *config.YAMLEditor
+	Catalog            *catalog.Catalog
+	RulesDir           string
+	MihomoAPI          string
+	MihomoSecret       string
+	ConfigPath         string
+	Mode               string
+	EffectivePath      string
+	PreviewConcurrency int
+	Apply              func() error // optional injection for tests
+	Catalogs           map[string]*catalog.Catalog
 }
 
 func New(cfg Config) *Server {
 	if cfg.Mode == "" {
 		cfg.Mode = "standalone"
 	}
-	secret := cfg.MihomoSecret
-	if secret == "" && cfg.EffectivePath != "" {
-		if e, err := config.NewYAMLEditor(cfg.EffectivePath); err == nil {
-			secret = e.GetSecret()
-		}
+	limit := cfg.PreviewConcurrency
+	if limit <= 0 || limit > MaxPreviewConcurrency {
+		limit = DefaultPreviewConcurrency
 	}
-	if secret == "" && cfg.Editor != nil {
-		secret = cfg.Editor.GetSecret()
-	}
-
-	return &Server{
+	srv := &Server{
+		previewSlots: make(chan struct{}, limit),
 		editor:       cfg.Editor,
 		catalog:      cfg.Catalog,
 		rulesDir:     cfg.RulesDir,
 		mihomoAPI:    strings.TrimRight(cfg.MihomoAPI, "/"),
-		mihomoSecret: secret,
+		mihomoSecret: cfg.MihomoSecret,
 		configPath:   cfg.ConfigPath,
 		httpClient:   &http.Client{Timeout: 10 * time.Second},
 		mode:         cfg.Mode, effectivePath: cfg.EffectivePath, apply: cfg.Apply, catalogs: cfg.Catalogs,
 	}
+	_, _ = srv.refreshSnapshotLocked() // invalid inputs fail closed on the first config read
+	return srv
 }
 
 func (s *Server) RegisterRoutes(mux *http.ServeMux) {
-	mux.HandleFunc("/api/local", s.guard(s.handleLocal))
-	mux.HandleFunc("/api/catalog", s.handleCatalog)
-	mux.HandleFunc("/api/catalog/refresh", s.handleCatalog)
-	mux.HandleFunc("/api/rules", s.guardMutation(s.handleRules))
-	mux.HandleFunc("/api/rules/preview", s.handleRulePreview)
-	mux.HandleFunc("/api/proxy-groups", s.guardMutation(s.handleProxyGroups))
-	mux.HandleFunc("/api/proxy-providers", s.guardMutation(s.handleProxyProviders))
-	mux.HandleFunc("/api/raw-rules", s.guardMutation(s.handleRawRules))
-	mux.HandleFunc("/api/domains", s.guardMutation(s.handleDomains))
-	mux.HandleFunc("/api/raw-rules/move", s.guardMutation(s.handleMoveRawRule))
-	mux.HandleFunc("/api/quic/global", s.guardMutation(s.handleGlobalQuic))
-	mux.HandleFunc("/api/reload", s.guard(s.handleReload))
-	mux.HandleFunc("/api/mihomo/status", s.handleMihomoStatus)
+	api := http.NewServeMux()
+	mux.Handle("/api/", boundedAPI(api))
+	api.HandleFunc("/api/local", s.handleLocal)
+	api.HandleFunc("/api/catalog", s.handleCatalog)
+	api.HandleFunc("/api/catalog/refresh", s.handleCatalog)
+	api.HandleFunc("/api/providers/refresh", s.traceProviderRefresh(s.handleProviderRefresh))
+	api.HandleFunc("/api/rules", s.guardMutation(s.handleRules))
+	api.HandleFunc("/api/rules/preview", s.handleRulePreview)
+	api.HandleFunc("/api/rules/preview/export", s.handleRulePreview)
+	api.HandleFunc("/api/inline-rulesets", s.guardMutation(s.handleInlineRulesets))
+	api.HandleFunc("/api/proxy-groups", s.guardMutation(s.handleProxyGroups))
+	api.HandleFunc("/api/proxy-providers", s.guardMutation(s.handleProxyProviders))
+	api.HandleFunc("/api/raw-rules", s.guardMutation(s.handleRawRules))
+	api.HandleFunc("/api/domains", s.guardMutation(s.handleDomains))
+	api.HandleFunc("/api/raw-rules/move", s.guardMutation(s.handleMoveRawRule))
+	api.HandleFunc("/api/quic/global", s.guardMutation(s.handleGlobalQuic))
+	api.HandleFunc("/api/reload", s.guard(s.handleReload))
+	api.HandleFunc("/api/mihomo/status", s.handleMihomoStatus)
+	api.HandleFunc("/api/operations/", s.handleOperation)
 
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/" && r.URL.Path != "/index.html" {

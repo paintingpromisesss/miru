@@ -1,0 +1,5 @@
+# Design
+
+Keep the writable editor under the transaction mutex. Build a separate immutable projection from stable source bytes, plus Nikki runtime routing targets when present. Compare file identity and metadata on config reads; publish complete generations through an atomic pointer, never mutable editor fields. Readers already in flight can finish with the old generation. Status uses the published secret without a stat or YAML parse. An invalid external edit is reported without replacing the last good generation. Revision conflict handling belongs to MIR-015.
+
+Read and validate request bodies before taking the writer lock. Allow at most 1 MiB and exactly one JSON object for body-bearing operations; preserve bodyless actions. A bounded nonblocking semaphore covers the full lifetime of a preview, with HTTP 429 rather than a growing queue. Keep finite client and listener deadlines. Each committed apply and any necessary recovery receive independent deadline contexts, not the browser context. Unit tests use channel-controlled local transports and disk fixtures, not a router.

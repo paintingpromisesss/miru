@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"reflect"
 	"regexp"
 	"slices"
@@ -85,10 +86,12 @@ func readProviderConfig(data []byte, mode string) (providerConfig, error) {
 }
 
 type providerCheck struct {
-	id      providerID
-	def     map[string]any
-	absent  bool
-	changed bool
+	id        providerID
+	def       map[string]any
+	previous  map[string]any
+	fileMtime time.Time
+	absent    bool
+	changed   bool
 }
 
 func providerChecks(before, after providerConfig) []providerCheck {
@@ -97,7 +100,7 @@ func providerChecks(before, after providerConfig) []providerCheck {
 		if _, exists := after.definitions[id]; !exists {
 			checks[id] = providerCheck{id: id, absent: true}
 		} else if !reflect.DeepEqual(old, after.definitions[id]) {
-			checks[id] = providerCheck{id: id, def: after.definitions[id], changed: true}
+			checks[id] = providerCheck{id: id, def: after.definitions[id], previous: old, changed: true}
 		}
 	}
 	for id, def := range after.definitions {
@@ -133,6 +136,7 @@ type controllerProvider struct {
 	Name, Type, VehicleType, Behavior, Format, TestURL, ExpectedStatus string
 	UpdatedAt                                                          time.Time
 	RuleCount                                                          int
+	Payload                                                            []string
 	Proxies                                                            []struct{ Name string }
 }
 
@@ -161,18 +165,40 @@ func (check providerCheck) confirmed(providers map[string]json.RawMessage, start
 	default:
 		return false
 	}
-	// A cached provider can have an old timestamp, but it cannot confirm a new definition.
-	if p.UpdatedAt.IsZero() || (check.changed && p.UpdatedAt.Before(started)) {
+	if p.UpdatedAt.IsZero() {
 		return false
 	}
+	if check.changed && p.UpdatedAt.Before(started) {
+		// File providers report the data file mtime, not when the core loaded it.
+		// Different visible metadata or a disambiguated rooted file stamp can
+		// prove the new definition even when the file itself predates the apply.
+		if !strings.EqualFold(vehicle, "file") || !check.provesFileDefinition(p) {
+			return false
+		}
+	}
+
 	if check.id.endpoint == "rules" {
 		behavior, _ := check.def["behavior"].(string)
 		format, _ := check.def["format"].(string)
 		if format == "" && check.def != nil && !strings.EqualFold(p.VehicleType, "inline") {
 			format = "yaml"
 		}
+		if strings.EqualFold(vehicle, "inline") {
+			payload, ok := check.def["payload"].([]any)
+			if !ok || len(payload) == 0 || len(p.Payload) != len(payload) || p.RuleCount != len(payload) || !strings.EqualFold(behavior, p.Behavior) {
+				return false
+			}
+			for i, raw := range payload {
+				rule, ok := raw.(string)
+				if !ok || rule != p.Payload[i] {
+					return false
+				}
+			}
+			return true
+		}
+
 		return p.RuleCount > 0 && (behavior == "" || strings.EqualFold(behavior, p.Behavior)) &&
-			(format == "" || strings.EqualFold(format, p.Format))
+			(format == "" || matchesControllerRuleFormat(format, p.Format))
 	}
 	if hc, ok := check.def["health-check"].(map[string]any); ok && hc["enable"] == true {
 		if url, ok := hc["url"].(string); ok && url != p.TestURL {
@@ -185,20 +211,64 @@ func (check providerCheck) confirmed(providers map[string]json.RawMessage, start
 	return len(p.Proxies) > 0 && p.Proxies[0].Name != ""
 }
 
-const providerConfirmationTimeout = 3 * time.Second
-
-func (s *Server) applyAndConfirm(checks []providerCheck) error {
-	started := time.Now()
-	// The existing test hook stands in for the whole apply operation.
-	if err := s.ReloadMihomo(); err != nil || len(checks) == 0 || s.apply != nil {
-		return err
+func (check providerCheck) provesFileDefinition(p controllerProvider) bool {
+	oldType, _ := check.previous["type"].(string)
+	if oldType != "" && !strings.EqualFold(oldType, p.VehicleType) {
+		return true
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), providerConfirmationTimeout)
-	defer cancel()
-	return s.waitForProviders(ctx, checks, started)
+	if check.id.endpoint != "rules" {
+		return false
+	}
+	oldBehavior, _ := check.previous["behavior"].(string)
+	newBehavior, _ := check.def["behavior"].(string)
+	if oldBehavior != "" && newBehavior != "" && !strings.EqualFold(oldBehavior, newBehavior) && strings.EqualFold(newBehavior, p.Behavior) {
+		return true
+	}
+	oldFormat, _ := check.previous["format"].(string)
+	newFormat, _ := check.def["format"].(string)
+	if oldFormat == "" {
+		oldFormat = "yaml"
+	}
+	if newFormat == "" {
+		newFormat = "yaml"
+	}
+	if !strings.EqualFold(oldFormat, newFormat) && matchesControllerRuleFormat(newFormat, p.Format) {
+		return true
+	}
+	return !check.fileMtime.IsZero() && check.fileMtime.Equal(p.UpdatedAt)
 }
 
+func (s *Server) fileProviderStamp(check providerCheck) time.Time {
+	if !check.changed || check.id.endpoint != "rules" || check.def["type"] != "file" || check.previous["type"] != "file" {
+		return time.Time{}
+	}
+	oldPath, _ := check.previous["path"].(string)
+	newPath, _ := check.def["path"].(string)
+	oldKey, oldErr := s.ruleCacheKey(oldPath)
+	newKey, newErr := s.ruleCacheKey(newPath)
+	if oldErr != nil || newErr != nil || oldKey == newKey {
+		return time.Time{}
+	}
+	root, err := s.openRuleCache()
+	if err != nil {
+		return time.Time{}
+	}
+	defer root.Close()
+	original, e1 := root.Stat(oldKey)
+	candidate, e2 := root.Stat(newKey)
+	if e1 != nil || e2 != nil || !original.Mode().IsRegular() || !candidate.Mode().IsRegular() || os.SameFile(original, candidate) || original.ModTime().Equal(candidate.ModTime()) {
+		return time.Time{}
+	}
+	return candidate.ModTime()
+}
+
+const providerConfirmationTimeout = 3 * time.Second
+
 func (s *Server) waitForProviders(ctx context.Context, checks []providerCheck, started time.Time) error {
+	checks = slices.Clone(checks)
+	for i := range checks {
+		checks[i].fileMtime = s.fileProviderStamp(checks[i])
+	}
 	ticker := time.NewTicker(200 * time.Millisecond)
 	defer ticker.Stop()
 	for {
@@ -225,16 +295,11 @@ func (s *Server) waitForProviders(ctx context.Context, checks []providerCheck, s
 }
 
 func (s *Server) controllerProviders(ctx context.Context, endpoint string) map[string]json.RawMessage {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.mihomoAPI+"/providers/"+endpoint, nil)
+	req, err := s.operationConnection(ctx).request(ctx, http.MethodGet, "/providers/"+endpoint, nil)
 	if err != nil {
 		return nil
 	}
-	if secret := s.controllerSecret(); secret != "" {
-		req.Header.Set("Authorization", "Bearer "+secret)
-	}
-	client := *s.httpClient
-	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	resp, err := client.Do(req)
+	resp, err := s.controllerDo(req)
 	if err != nil {
 		return nil
 	}
